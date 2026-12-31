@@ -98,10 +98,13 @@ type InviteBundle struct {
 	PIN        string                 `json:"pin"`
 	PINDisplay string                 `json:"pin_display"`
 	Role       platform.ComponentRole `json:"role"`
+	Endpoints  []string               `json:"endpoints"`
 	PagesURL   string                 `json:"pages_url"`
 	PairURI    string                 `json:"pair_uri"`
 	PixelSVGQR string                 `json:"pixel_svg_qr"`
 	TerminalQR string                 `json:"-"`
+	TTLSeconds int64                  `json:"ttl_seconds"`
+	MaxUses    int                    `json:"max_uses"`
 	ExpiresAt  time.Time              `json:"expires_at"`
 }
 
@@ -118,7 +121,7 @@ type Service struct {
 // NewService constructs a Hub application service.
 func NewService(repo Repository, cfg Config) *Service {
 	if cfg.InviteTTL <= 0 {
-		cfg.InviteTTL = 10 * time.Minute
+		cfg.InviteTTL = 24 * time.Hour
 	}
 	if cfg.JobLeaseTTL <= 0 {
 		cfg.JobLeaseTTL = 3 * time.Minute
@@ -153,6 +156,11 @@ func (s *Service) Signer() *auth.Signer {
 	return s.signer
 }
 
+// HubMeta returns the configured Hub display name and advertised LAN endpoints.
+func (s *Service) HubMeta() (string, []string) {
+	return s.cfg.HubName, append([]string(nil), s.cfg.DefaultEndpoints...)
+}
+
 func (s *Service) emit(eventType string, payload any) {
 	s.dispatchMu.RLock()
 	d := s.dispatcher
@@ -162,13 +170,27 @@ func (s *Service) emit(eventType string, payload any) {
 	}
 }
 
-// CreateInvite mints a 6-digit random PIN, personalized GitHub Pages URL, and both terminal & SVG QR codes.
+// CreateInvite mints a 6-digit random PIN using the default service InviteTTL.
 func (s *Service) CreateInvite(ctx context.Context, role platform.ComponentRole, endpoints []string, maxUses int) (InviteBundle, error) {
+	return s.CreateInviteWithTTL(ctx, role, endpoints, maxUses, s.cfg.InviteTTL)
+}
+
+// CreateInviteWithTTL mints a 6-digit random PIN with an explicit validity duration, personalized link, and QR codes.
+func (s *Service) CreateInviteWithTTL(ctx context.Context, role platform.ComponentRole, endpoints []string, maxUses int, ttl time.Duration) (InviteBundle, error) {
 	if len(endpoints) == 0 {
 		endpoints = s.cfg.DefaultEndpoints
 	}
 	if maxUses <= 0 {
-		maxUses = 1
+		maxUses = 20
+	}
+	if ttl <= 0 {
+		ttl = s.cfg.InviteTTL
+	}
+	if ttl < time.Minute {
+		ttl = time.Minute
+	}
+	if ttl > 3650*24*time.Hour {
+		ttl = 3650 * 24 * time.Hour
 	}
 	pin, err := pairing.GeneratePIN()
 	if err != nil {
@@ -202,7 +224,7 @@ func (s *Service) CreateInvite(ctx context.Context, role platform.ComponentRole,
 		CertThumbprint: s.cfg.CertThumbprint,
 		MaxUses:        maxUses,
 		MaxFailures:    s.cfg.MaxFailedAttempts,
-		ExpiresAt:      now.Add(s.cfg.InviteTTL),
+		ExpiresAt:      now.Add(ttl),
 		CreatedAt:      now,
 	}
 	if err := s.repo.SaveInvite(ctx, sess); err != nil {
@@ -214,10 +236,13 @@ func (s *Service) CreateInvite(ctx context.Context, role platform.ComponentRole,
 		PIN:        pin,
 		PINDisplay: pin[:3] + "-" + pin[3:],
 		Role:       role,
+		Endpoints:  append([]string(nil), endpoints...),
 		PagesURL:   pagesURL,
 		PairURI:    pairURI,
 		PixelSVGQR: mat.RenderPixelSVG(224),
 		TerminalQR: mat.RenderTerminal(),
+		TTLSeconds: int64(ttl / time.Second),
+		MaxUses:    maxUses,
 		ExpiresAt:  sess.ExpiresAt,
 	}, nil
 }

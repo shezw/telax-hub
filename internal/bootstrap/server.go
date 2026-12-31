@@ -28,6 +28,7 @@ import (
 	hubhttp "github.com/shezw/telax-hub/internal/interfaces/http"
 	"github.com/shezw/telax-hub/internal/interfaces/udp"
 	hubws "github.com/shezw/telax-hub/internal/interfaces/ws"
+	"github.com/shezw/telax-proto/netutil"
 	"github.com/shezw/telax-proto/pairing"
 )
 
@@ -40,6 +41,7 @@ type Options struct {
 	PagesBaseURL string
 	PostgresDSN  string
 	SnapshotFile string
+	DataDir      string
 	StaticUIDir  string
 }
 
@@ -58,7 +60,7 @@ func NewApp(ctx context.Context, opts Options) (*App, error) {
 		opts.HubName = "TelaX-Studio-Hub"
 	}
 	if opts.ListenAddr == "" {
-		opts.ListenAddr = "0.0.0.0:8788"
+		opts.ListenAddr = "0.0.0.0:" + netutil.DefaultHubPort
 	}
 	if opts.PagesBaseURL == "" {
 		opts.PagesBaseURL = pairing.DefaultPagesBaseURL
@@ -83,12 +85,12 @@ func NewApp(ctx context.Context, opts Options) (*App, error) {
 		DefaultEndpoints:  endpoints,
 		PagesBaseURL:      opts.PagesBaseURL,
 		CertThumbprint:    fp,
-		InviteTTL:         10 * time.Minute,
+		InviteTTL:         24 * time.Hour,
 		JobLeaseTTL:       3 * time.Minute,
-		MaxFailedAttempts: 5,
+		MaxFailedAttempts: 10,
 	})
 	wsMux := hubws.NewMultiplexer(svc)
-	gw := hubhttp.NewGateway(svc, wsMux, opts.StaticUIDir)
+	gw := hubhttp.NewGateway(svc, wsMux, opts.StaticUIDir, opts.DataDir)
 
 	if opts.UDPAddr != "" {
 		go func() {
@@ -134,20 +136,11 @@ func detectEndpoints(explicitHost, listenAddr string) []string {
 	}
 	_, port, err := net.SplitHostPort(listenAddr)
 	if err != nil || port == "" {
-		port = "8788"
+		port = netutil.DefaultHubPort
 	}
 	var out []string
-	addrs, err := net.InterfaceAddrs()
-	if err == nil {
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok || ipNet.IP.IsLoopback() {
-				continue
-			}
-			if ip4 := ipNet.IP.To4(); ip4 != nil {
-				out = append(out, net.JoinHostPort(ip4.String(), port))
-			}
-		}
+	for _, ip := range netutil.DetectLANIPv4s() {
+		out = append(out, net.JoinHostPort(ip, port))
 	}
 	if len(out) == 0 {
 		out = append(out, net.JoinHostPort("127.0.0.1", port))

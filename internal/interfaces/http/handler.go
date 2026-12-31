@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"os"
@@ -33,6 +34,7 @@ import (
 	"github.com/shezw/telax-hub/internal/infrastructure/persistence"
 	hubws "github.com/shezw/telax-hub/internal/interfaces/ws"
 	"github.com/shezw/telax-proto/auth"
+	"github.com/shezw/telax-proto/autostart"
 	"github.com/shezw/telax-proto/errs"
 	"github.com/shezw/telax-proto/platform"
 	"github.com/shezw/telax-proto/protocol"
@@ -44,19 +46,26 @@ type Gateway struct {
 	wsMux      *hubws.Multiplexer
 	mux        *http.ServeMux
 	httpClient *http.Client
+	dataDir    string
 }
 
 // NewGateway constructs a REST + WS + 4-Tier Media Range gateway with all v1 routes registered.
-func NewGateway(svc *hub.Service, wsMux *hubws.Multiplexer, staticUIDir string) *Gateway {
+func NewGateway(svc *hub.Service, wsMux *hubws.Multiplexer, staticUIDir string, dataDirs ...string) *Gateway {
+	dataDir := ""
+	if len(dataDirs) > 0 {
+		dataDir = dataDirs[0]
+	}
 	g := &Gateway{
 		svc:        svc,
 		wsMux:      wsMux,
 		mux:        http.NewServeMux(),
 		httpClient: &http.Client{Timeout: 120 * time.Second},
+		dataDir:    dataDir,
 	}
 
-	// Health, Auth & RBAC Projects
+	// Health, System Autostart, Auth & RBAC Projects
 	g.mux.HandleFunc("/api/v1/health", g.handleHealth)
+	g.mux.HandleFunc("/api/v1/system/autostart", g.handleAutostart)
 	g.mux.HandleFunc("/api/v1/auth/login", g.handleLogin)
 	g.mux.HandleFunc("/api/v1/auth/users", g.handleUsers)
 	g.mux.HandleFunc("/api/v1/projects", g.handleProjects)
@@ -94,8 +103,12 @@ func NewGateway(svc *hub.Service, wsMux *hubws.Multiplexer, staticUIDir string) 
 		g.mux.HandleFunc("/api/v1/ws/client", wsMux.HandleClientWS)
 	}
 
+	// Dedicated Graphical Server Console (/console) + Embedded Full Studio Workbench (/)
+	g.mux.HandleFunc("/console", g.handleHubConsole)
 	if staticUIDir != "" {
 		g.mux.Handle("/", http.FileServer(http.Dir(staticUIDir)))
+	} else if subFS, err := fs.Sub(embeddedStudioUI, "webui"); err == nil {
+		g.mux.Handle("/", http.FileServer(http.FS(subFS)))
 	}
 	return g
 }
@@ -136,12 +149,66 @@ func (g *Gateway) callerClaims(r *http.Request) auth.SessionClaims {
 
 func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
 	osName, archName := platform.NormalizeGoRuntime(runtime.GOOS, runtime.GOARCH)
+	hubName, endpoints := g.svc.HubMeta()
 	writeOK(w, map[string]any{
 		"service":       "telax-hub",
+		"hub_name":      hubName,
+		"endpoints":     endpoints,
+		"pid":           os.Getpid(),
+		"data_dir":      g.dataDir,
 		"os":            osName,
 		"arch":          archName,
 		"postgres_mode": persistence.ResolveProvisionMode(persistence.ProvisionAuto),
 	})
+}
+
+func (g *Gateway) handleHubConsole(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, hubConsoleHTML)
+}
+
+func (g *Gateway) handleAutostart(w http.ResponseWriter, r *http.Request) {
+	mgr, err := autostart.DefaultManager()
+	if err != nil {
+		writeErr(w, errs.Wrap(errs.CodeInternal, "init autostart manager", err))
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		st, err := mgr.Query("hub")
+		if err != nil {
+			writeErr(w, errs.Wrap(errs.CodeInternal, "query autostart", err))
+			return
+		}
+		writeOK(w, st)
+	case http.MethodPost:
+		var dto struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
+			writeErr(w, errs.Wrap(errs.CodeInvalidArgument, "invalid json body", err))
+			return
+		}
+		var st autostart.Status
+		if dto.Enabled {
+			st, err = mgr.Enable(autostart.Spec{
+				ID:          "hub",
+				DisplayName: "TelaX Hub Server",
+				Args:        []string{"serve", "--headless"},
+				WorkDir:     g.dataDir,
+			})
+		} else {
+			st, err = mgr.Disable("hub")
+		}
+		if err != nil {
+			writeErr(w, errs.Wrap(errs.CodeInternal, "update autostart", err))
+			return
+		}
+		writeOK(w, st)
+	default:
+		writeErr(w, errs.New(errs.CodeInvalidArgument, "GET or POST required"))
+	}
 }
 
 func (g *Gateway) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -203,16 +270,21 @@ func (g *Gateway) handleInvites(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var dto struct {
-		Role      string   `json:"role"`
-		Endpoints []string `json:"endpoints"`
-		MaxUses   int      `json:"max_uses"`
+		Role       string   `json:"role"`
+		Endpoints  []string `json:"endpoints"`
+		MaxUses    int      `json:"max_uses"`
+		TTLSeconds int64    `json:"ttl_seconds"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&dto)
 	role := platform.ComponentRole(strings.TrimSpace(dto.Role))
 	if role == "" {
 		role = platform.RoleNode
 	}
-	bundle, err := g.svc.CreateInvite(r.Context(), role, dto.Endpoints, dto.MaxUses)
+	var ttl time.Duration
+	if dto.TTLSeconds > 0 {
+		ttl = time.Duration(dto.TTLSeconds) * time.Second
+	}
+	bundle, err := g.svc.CreateInviteWithTTL(r.Context(), role, dto.Endpoints, dto.MaxUses, ttl)
 	if err != nil {
 		writeErr(w, err)
 		return
