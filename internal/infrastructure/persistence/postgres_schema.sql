@@ -1,0 +1,116 @@
+-- telax-hub
+-- internal/infrastructure/persistence/postgres_schema.sql    2026-12-31
+--
+-- @link    : https://github.com/shezw/telax-hub
+-- @author  : shezw
+-- @email   : hello@shezw.com
+
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    global_role TEXT NOT NULL DEFAULT 'artist',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    owner_id TEXT NOT NULL REFERENCES users(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS project_members (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    PRIMARY KEY (project_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS pairing_tokens (
+    id TEXT PRIMARY KEY,
+    pin_code TEXT NOT NULL,
+    role TEXT NOT NULL,
+    cert_thumbprint TEXT NOT NULL DEFAULT '',
+    max_uses INT NOT NULL DEFAULT 1,
+    used_count INT NOT NULL DEFAULT 0,
+    failed_attempts INT NOT NULL DEFAULT 0,
+    max_failures INT NOT NULL DEFAULT 5,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    os TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    p2p_endpoint TEXT NOT NULL DEFAULT '',
+    seeding_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    seeding_quota_gb BIGINT NOT NULL DEFAULT 0,
+    capabilities TEXT[] NOT NULL DEFAULT '{}',
+    gpus_json JSONB NOT NULL DEFAULT '[]'::JSONB,
+    active_jobs INT NOT NULL DEFAULT 0,
+    online BOOLEAN NOT NULL DEFAULT TRUE,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS blobs (
+    blob_sha256 TEXT PRIMARY KEY,
+    logical_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    total_bytes BIGINT NOT NULL,
+    chunk_size BIGINT NOT NULL,
+    chunks_json JSONB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS blob_locations (
+    blob_sha256 TEXT NOT NULL REFERENCES blobs(blob_sha256) ON DELETE CASCADE,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    p2p_endpoint TEXT NOT NULL,
+    verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (blob_sha256, node_id)
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    creator_id TEXT REFERENCES users(id),
+    executed_node_id TEXT REFERENCES nodes(id),
+    blob_sha256 TEXT NOT NULL REFERENCES blobs(blob_sha256),
+    thumb_sha256 TEXT,
+    scrub_sha256 TEXT,
+    media_meta_json JSONB NOT NULL DEFAULT '{}'::JSONB,
+    params_json JSONB NOT NULL DEFAULT '{}'::JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_assets_params_gin ON assets USING GIN (params_json);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    scene TEXT NOT NULL,
+    required_caps TEXT[] NOT NULL DEFAULT '{}',
+    min_vram_mb BIGINT NOT NULL DEFAULT 0,
+    pinned_node_id TEXT,
+    assigned_node_id TEXT,
+    priority INT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    lease_until TIMESTAMPTZ,
+    parameters_json JSONB NOT NULL DEFAULT '{}'::JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_dispatch ON jobs (status, priority DESC, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS review_items (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    shot_id TEXT NOT NULL,
+    asset_id TEXT REFERENCES assets(id),
+    grade TEXT NOT NULL DEFAULT 'PENDING',
+    locked_by_director BOOLEAN NOT NULL DEFAULT FALSE,
+    annotations_json JSONB NOT NULL DEFAULT '[]'::JSONB,
+    version BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

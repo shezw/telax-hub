@@ -1,0 +1,20 @@
+# telax-hub
+# configs/config.yaml    2026-12-31
+#
+# @link    : https://github.com/shezw/telax-hub
+# @author  : shezw
+# @email   : hello@shezw.com
+
+mode: monolith
+hub_name: TelaX-Studio-Hub
+listen_addr: 0.0.0.0:8788
+pages_base_url: https://shezw.github.io/telax/join
+database:
+  # auto selects embedded Postgres on 64-bit desktop/server hosts and external Postgres on linux/arm32
+  provision_mode: auto
+  dsn: postgres://telax@127.0.0.1:55432/telax?sslmode=disable
+  embedded_data_dir: ./pgdata
+pairing:
+  ttl_seconds: 600
+  max_failed_attempts: 5
+  default_max_uses: 1
