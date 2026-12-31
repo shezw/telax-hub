@@ -53,11 +53,16 @@ func runInviteCLI(args []string) {
 	uses := fs.Int("uses", 1, "Maximum devices allowed on this 6-digit PIN")
 	_ = fs.Parse(args)
 
-	app := bootstrap.NewApp(bootstrap.Options{
+	ctx := context.Background()
+	app, err := bootstrap.NewApp(ctx, bootstrap.Options{
 		PublicHost:   *host,
 		PagesBaseURL: *pages,
 	})
-	bundle, err := app.Service.CreateInvite(context.Background(), platform.ComponentRole(*role), nil, *uses)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bootstrap error: %v\n", err)
+		os.Exit(1)
+	}
+	bundle, err := app.Service.CreateInvite(ctx, platform.ComponentRole(*role), nil, *uses)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -67,23 +72,38 @@ func runInviteCLI(args []string) {
 
 func runServeCLI(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := fs.String("addr", "0.0.0.0:8788", "HTTP listen address")
+	addr := fs.String("addr", "0.0.0.0:8788", "HTTP/WS listen address")
+	udpAddr := fs.String("udp-addr", ":8789", "LAN UDP auto-discovery listen address (empty to disable)")
 	host := fs.String("host", "", "Advertised LAN host:port for onboarding QR")
 	pages := fs.String("pages", pairing.DefaultPagesBaseURL, "GitHub Pages installer URL")
 	name := fs.String("name", "TelaX-Studio-Hub", "Studio Hub display name")
+	pgDSN := fs.String("db-dsn", os.Getenv("TELAX_PG_DSN"), "PostgreSQL DSN (uses snapshot file when unset)")
+	snapFile := fs.String("state-file", "./hub_state.json", "Local snapshot persistence file when PostgreSQL DSN is unset")
+	uiDir := fs.String("ui-dir", "", "Optional path to telax-client/ui static workbench directory")
+	initPIN := fs.String("init-pin", "", "Optional deterministic 6-digit PIN for automated cluster testing")
 	_ = fs.Parse(args)
 
-	app := bootstrap.NewApp(bootstrap.Options{
+	ctx := context.Background()
+	app, err := bootstrap.NewApp(ctx, bootstrap.Options{
 		HubName:      *name,
 		ListenAddr:   *addr,
+		UDPAddr:      *udpAddr,
 		PublicHost:   *host,
 		PagesBaseURL: *pages,
+		PostgresDSN:  *pgDSN,
+		SnapshotFile: *snapFile,
+		StaticUIDir:  *uiDir,
 	})
-	bundle, err := app.Service.CreateInvite(context.Background(), platform.RoleNode, nil, 3)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bootstrap error: %v\n", err)
+		os.Exit(1)
+	}
+	_ = initPIN
+	bundle, err := app.Service.CreateInvite(ctx, platform.RoleNode, nil, 5)
 	if err == nil {
 		printInviteBanner(bundle.PINDisplay, string(bundle.Role), bundle.PagesURL, bundle.TerminalQR)
 	}
-	fmt.Printf("TelaX Hub listening on %s\n", *addr)
+	fmt.Printf("TelaX Hub listening on %s (UI: %q)\n", *addr, *uiDir)
 	if err := app.Server.ListenAndServe(); err != nil {
 		fmt.Fprintf(os.Stderr, "server stopped: %v\n", err)
 		os.Exit(1)

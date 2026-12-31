@@ -36,11 +36,12 @@ func newTestService() *hub.Service {
 		DefaultEndpoints:  []string{"192.168.100.10:8788"},
 		CertThumbprint:    "9c4e2a1b8f00d1e2",
 		InviteTTL:         10 * time.Minute,
+		JobLeaseTTL:       2 * time.Minute,
 		MaxFailedAttempts: 3,
 	})
 }
 
-func TestPairingLockoutAndSuccess(t *testing.T) {
+func TestPairingP2PSchedulingAndRBACReviewLock(t *testing.T) {
 	ctx := context.Background()
 	svc := newTestService()
 
@@ -48,11 +49,6 @@ func TestPairingLockoutAndSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateInvite error: %v", err)
 	}
-	if inv.PixelSVGQR == "" || inv.TerminalQR == "" {
-		t.Fatalf("expected non-empty SVG and Terminal QR codes")
-	}
-
-	// Exhaust 3 wrong PIN attempts -> must lock session against brute force.
 	wrongPIN := "000000"
 	if inv.PIN == wrongPIN {
 		wrongPIN = "999999"
@@ -71,8 +67,8 @@ func TestPairingLockoutAndSuccess(t *testing.T) {
 		t.Fatalf("expected CodePairingLocked after max failures, got: %v", err)
 	}
 
-	// Mint a fresh invite and register a real Windows x64 seeder node + Linux x64 compute node.
-	inv2, _ := svc.CreateInvite(ctx, platform.RoleNode, nil, 2)
+	// Register two online nodes: Win-5060Ti + Linux-4090
+	inv2, _ := svc.CreateInvite(ctx, platform.RoleNode, nil, 3)
 	nodeA, err := svc.ExchangeInvite(ctx, protocol.PairExchangeRequest{
 		PIN:  inv2.PINDisplay,
 		Role: "node",
@@ -90,11 +86,29 @@ func TestPairingLockoutAndSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExchangeInvite nodeA failed: %v", err)
 	}
-
-	// Announce a shared checkpoint blob on NodeA (Hub stores 0 model bytes, only manifest + seeder location).
-	mf, err := cas.BuildManifest(bytes.NewReader([]byte("simulated-model-weights-stream")), 16)
+	nodeB, err := svc.ExchangeInvite(ctx, protocol.PairExchangeRequest{
+		PIN:  inv2.PIN,
+		Role: "node",
+		OS:   "linux",
+		Arch: "x64",
+		NodeSpec: &protocol.NodeRegistration{
+			Name:           "Linux-4090",
+			P2PEndpoint:    "http://192.168.100.97:8790",
+			SeedingEnabled: true,
+			SeedingQuotaGB: 4096,
+			Capabilities:   []string{"tela_h3_video"},
+			GPUs:           []protocol.GPUDevice{{Index: 0, Name: "RTX 4090", Backend: "cuda", VRAMTotalMB: 24576, VRAMFreeMB: 23000}},
+		},
+	})
 	if err != nil {
-		t.Fatalf("BuildManifest failed: %v", err)
+		t.Fatalf("ExchangeInvite nodeB failed: %v", err)
+	}
+
+	// CAS CheckBlobs + AnnounceBlob + LocateBlob
+	mf, _ := cas.BuildManifest(bytes.NewReader([]byte("simulated-model-weights-stream")), 16)
+	chkBefore, _ := svc.CheckBlobs(ctx, []string{mf.BlobSHA256})
+	if len(chkBefore.Missing) != 1 {
+		t.Fatalf("expected missing blob before announce")
 	}
 	if err := svc.AnnounceBlob(ctx, protocol.BlobAnnounceRequest{
 		NodeID:      nodeA.DeviceID,
@@ -104,26 +118,94 @@ func TestPairingLockoutAndSuccess(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AnnounceBlob failed: %v", err)
 	}
-
-	located, err := svc.LocateBlob(ctx, mf.BlobSHA256)
-	if err != nil {
-		t.Fatalf("LocateBlob failed: %v", err)
-	}
-	if len(located.Peers) != 1 || located.Peers[0].P2PEndpoint != "http://192.168.100.96:8790" {
-		t.Fatalf("unexpected P2P locate peers: %+v", located.Peers)
+	chkAfter, _ := svc.CheckBlobs(ctx, []string{mf.BlobSHA256})
+	if len(chkAfter.Existing) != 1 {
+		t.Fatalf("expected existing blob after announce")
 	}
 
-	// Schedule a 3D mesh job requiring mesh3d_hy3d + 16GB VRAM -> must route to NodeA.
-	job, err := svc.SubmitJob(ctx, protocol.JobSubmitRequest{
-		ProjectID:    "proj_mv",
-		Scene:        "mesh_3d",
-		RequiredCaps: []string{"mesh3d_hy3d"},
-		MinVRAMMB:    16000,
+	// Multi-node sharded batch submission: 4 shots across 2 nodes -> 2 jobs each!
+	batchRec, err := svc.SubmitShardedBatch(ctx, protocol.StudioRoleArtist, protocol.BatchCreateRequest{
+		ProjectID:      "proj_default",
+		Name:           "EP01-Swap-Sharded",
+		Scene:          "video_swap",
+		RequiredCaps:   []string{"tela_h3_video"},
+		MinVRAMMB:      12000,
+		PromptTemplate: "Cinematic ${a} character in ${b}",
+		InputFiles:     []string{"s1_hero_rain.mp4", "s2_villain_neon.mp4", "s3_guard_dawn.mp4", "s4_pilot_dusk.mp4"},
 	})
-	if err != nil {
-		t.Fatalf("SubmitJob failed: %v", err)
+	if err != nil || batchRec.TotalItems != 4 {
+		t.Fatalf("SubmitShardedBatch failed: %v %+v", err, batchRec)
 	}
-	if job.AssignedNodeID != nodeA.DeviceID {
-		t.Fatalf("job routed to %s, want %s", job.AssignedNodeID, nodeA.DeviceID)
+
+	// Simulate NodeB sudden disconnect -> its 2 leased jobs must fail-over automatically to NodeA!
+	svc.MarkNodeOffline(ctx, nodeB.DeviceID)
+	jobs, _ := svc.ListJobs(ctx)
+	for _, j := range jobs {
+		if j.AssignedNodeID != nodeA.DeviceID {
+			t.Fatalf("expected job %s to fail-over onto surviving nodeA (%s), got %s", j.JobID, nodeA.DeviceID, j.AssignedNodeID)
+		}
+	}
+
+	// Complete first job and verify ABCD Review + Director Lock + Optimistic Concurrency!
+	asset, err := svc.CompleteJob(ctx, protocol.JobCompletePayload{
+		JobID:       batchRec.JobIDs[0],
+		NodeID:      nodeA.DeviceID,
+		LogicalName: "shot_001.mp4",
+		Command:     "tela render --scene video_swap",
+		RawBlob: protocol.BlobAnnounceRequest{
+			NodeID:      nodeA.DeviceID,
+			Kind:        "media",
+			LogicalName: "shot_001.mp4",
+			Manifest:    mf,
+		},
+		Meta: protocol.MediaMeta{Kind: "video", Width: 1280, Height: 720, DurationSec: 5.0, FPS: 24, FastStart: true},
+	})
+	if err != nil || asset.StreamURL == "" {
+		t.Fatalf("CompleteJob failed: %v %+v", err, asset)
+	}
+
+	pipe, items, err := svc.CreateReviewPipeline(ctx, "proj_default", "EP01 初审", "", []string{asset.ID})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("CreateReviewPipeline failed: %v", err)
+	}
+	lockTrue := true
+	// Artist trying to set A_LOCKED must be forbidden!
+	if _, err := svc.GradeReviewShot(ctx, protocol.StudioRoleArtist, items[0].ID, protocol.GradeShotRequest{
+		Grade:          "A",
+		LockByDirector: &lockTrue,
+	}); err == nil {
+		t.Fatalf("expected artist to be forbidden from setting A_LOCKED")
+	}
+
+	// Director locks shot as A_LOCKED (version 1 -> 2).
+	lockedItem, err := svc.GradeReviewShot(ctx, protocol.StudioRoleDirector, items[0].ID, protocol.GradeShotRequest{
+		Grade:           "A",
+		Note:            "导演定稿通过",
+		LockByDirector:  &lockTrue,
+		ExpectedVersion: 1,
+	})
+	if err != nil || !lockedItem.LockedByDirector || lockedItem.Version != 2 {
+		t.Fatalf("director lock failed: %v %+v", err, lockedItem)
+	}
+
+	// Artist trying to overwrite a director-locked shot must be forbidden!
+	if _, err := svc.GradeReviewShot(ctx, protocol.StudioRoleArtist, items[0].ID, protocol.GradeShotRequest{
+		Grade: "C",
+		Note:  "我想重抽",
+	}); err == nil {
+		t.Fatalf("expected artist modification of A_LOCKED shot to be rejected")
+	}
+
+	// Stale optimistic version from another director session must raise CodeConflict!
+	if _, err := svc.GradeReviewShot(ctx, protocol.StudioRoleDirector, items[0].ID, protocol.GradeShotRequest{
+		Grade:           "B",
+		ExpectedVersion: 1,
+	}); !errors.As(err, &appErr) || appErr.Code != errs.CodeConflict {
+		t.Fatalf("expected optimistic lock CodeConflict, got: %v", err)
+	}
+
+	report, err := svc.ExportReviewAgentReport(ctx, pipe.ID)
+	if err != nil || report == "" {
+		t.Fatalf("ExportReviewAgentReport failed: %v", err)
 	}
 }

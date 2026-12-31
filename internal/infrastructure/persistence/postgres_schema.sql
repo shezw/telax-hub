@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
+    passcode_hash TEXT NOT NULL DEFAULT '',
     global_role TEXT NOT NULL DEFAULT 'artist',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     seeding_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     seeding_quota_gb BIGINT NOT NULL DEFAULT 0,
     capabilities TEXT[] NOT NULL DEFAULT '{}',
+    installed_packs TEXT[] NOT NULL DEFAULT '{}',
     gpus_json JSONB NOT NULL DEFAULT '[]'::JSONB,
     active_jobs INT NOT NULL DEFAULT 0,
     online BOOLEAN NOT NULL DEFAULT TRUE,
@@ -75,42 +77,98 @@ CREATE TABLE IF NOT EXISTS blob_locations (
 
 CREATE TABLE IF NOT EXISTS assets (
     id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    creator_id TEXT REFERENCES users(id),
-    executed_node_id TEXT REFERENCES nodes(id),
-    blob_sha256 TEXT NOT NULL REFERENCES blobs(blob_sha256),
-    thumb_sha256 TEXT,
-    scrub_sha256 TEXT,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    creator_id TEXT NOT NULL DEFAULT '',
+    executed_node_id TEXT NOT NULL DEFAULT '',
+    scene TEXT NOT NULL DEFAULT '',
+    favorite BOOLEAN NOT NULL DEFAULT FALSE,
+    blob_sha256 TEXT NOT NULL,
+    thumb_sha256 TEXT NOT NULL DEFAULT '',
+    scrub_sha256 TEXT NOT NULL DEFAULT '',
     media_meta_json JSONB NOT NULL DEFAULT '{}'::JSONB,
     params_json JSONB NOT NULL DEFAULT '{}'::JSONB,
+    command TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_assets_params_gin ON assets USING GIN (params_json);
+CREATE INDEX IF NOT EXISTS idx_assets_project_created ON assets (project_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL DEFAULT '',
+    submitter_id TEXT NOT NULL DEFAULT '',
     scene TEXT NOT NULL,
     required_caps TEXT[] NOT NULL DEFAULT '{}',
     min_vram_mb BIGINT NOT NULL DEFAULT 0,
-    pinned_node_id TEXT,
-    assigned_node_id TEXT,
+    pinned_node_id TEXT NOT NULL DEFAULT '',
+    assigned_node_id TEXT NOT NULL DEFAULT '',
     priority INT NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'queued',
+    progress_pct INT NOT NULL DEFAULT 0,
+    output_asset_id TEXT NOT NULL DEFAULT '',
+    command TEXT NOT NULL DEFAULT '',
+    error_msg TEXT NOT NULL DEFAULT '',
     lease_until TIMESTAMPTZ,
     parameters_json JSONB NOT NULL DEFAULT '{}'::JSONB,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_dispatch ON jobs (status, priority DESC, created_at ASC);
 
+CREATE TABLE IF NOT EXISTS batch_runs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    scene TEXT NOT NULL,
+    prompt_template TEXT NOT NULL DEFAULT '',
+    total_items INT NOT NULL DEFAULT 0,
+    completed_items INT NOT NULL DEFAULT 0,
+    failed_items INT NOT NULL DEFAULT 0,
+    job_ids TEXT[] NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS review_pipelines (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    round_num INT NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS review_items (
     id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    pipeline_id TEXT NOT NULL REFERENCES review_pipelines(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
     shot_id TEXT NOT NULL,
-    asset_id TEXT REFERENCES assets(id),
+    asset_id TEXT NOT NULL,
     grade TEXT NOT NULL DEFAULT 'PENDING',
+    note TEXT NOT NULL DEFAULT '',
+    reroll_count INT NOT NULL DEFAULT 0,
     locked_by_director BOOLEAN NOT NULL DEFAULT FALSE,
     annotations_json JSONB NOT NULL DEFAULT '[]'::JSONB,
     version BIGINT NOT NULL DEFAULT 1,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS chat_conversations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    target_node_id TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    executed_node_id TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

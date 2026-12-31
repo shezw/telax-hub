@@ -12,7 +12,7 @@
    @email   : hello@shezw.com
 */
 
-// Package hub orchestrates TelaX Studio pairing, fleet scheduling, and zero-storage P2P blob tracking.
+// Package hub orchestrates TelaX Studio pairing, RBAC, WS fleet scheduling, and zero-storage P2P blob tracking.
 package hub
 
 import (
@@ -20,9 +20,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/shezw/telax-hub/internal/domain/studio"
+	"github.com/shezw/telax-proto/auth"
 	"github.com/shezw/telax-proto/errs"
 	"github.com/shezw/telax-proto/pairing"
 	"github.com/shezw/telax-proto/platform"
@@ -30,27 +32,63 @@ import (
 	"github.com/shezw/telax-proto/qr"
 )
 
-// Repository defines the persistence boundary consumed by Service.
+// Repository defines the full persistence boundary consumed by Service.
 type Repository interface {
+	GetUserByUsername(ctx context.Context, username string) (protocol.UserRecord, bool, error)
+	ListUsers(ctx context.Context) ([]protocol.UserRecord, error)
+	SaveProject(ctx context.Context, p protocol.ProjectRecord) error
+	ListProjectsForUser(ctx context.Context, userID string, viewAll bool) ([]protocol.ProjectRecord, error)
+
 	SaveInvite(ctx context.Context, inv studio.InviteSession) error
 	ListActiveInvites(ctx context.Context, now time.Time) ([]studio.InviteSession, error)
 	UpdateInvite(ctx context.Context, inv studio.InviteSession) error
+
 	UpsertNode(ctx context.Context, node studio.ComputeNode) error
 	ListNodes(ctx context.Context) ([]studio.ComputeNode, error)
 	GetNode(ctx context.Context, nodeID string) (studio.ComputeNode, bool, error)
+
 	UpsertBlobLocation(ctx context.Context, req protocol.BlobAnnounceRequest, now time.Time) error
 	GetTrackedBlob(ctx context.Context, sha256Hex string) (studio.TrackedBlob, bool, error)
+
+	SaveAsset(ctx context.Context, a protocol.AssetRecord) error
+	ListAssets(ctx context.Context, projectID string) ([]protocol.AssetRecord, error)
+	ToggleAssetFavorite(ctx context.Context, assetID string, fav bool) error
+
 	SaveJob(ctx context.Context, job protocol.JobRecord) error
+	GetJob(ctx context.Context, jobID string) (protocol.JobRecord, bool, error)
 	ListJobs(ctx context.Context) ([]protocol.JobRecord, error)
+
+	SaveBatch(ctx context.Context, b protocol.BatchRunRecord) error
+	ListBatches(ctx context.Context, projectID string) ([]protocol.BatchRunRecord, error)
+
+	SavePipeline(ctx context.Context, p protocol.ReviewPipelineRecord, items []protocol.ReviewItemRecord) error
+	ListPipelines(ctx context.Context, projectID string) ([]protocol.ReviewPipelineRecord, error)
+	ListReviewItems(ctx context.Context, pipelineID string) ([]protocol.ReviewItemRecord, error)
+	GetReviewItem(ctx context.Context, itemID string) (protocol.ReviewItemRecord, bool, error)
+	UpdateReviewItemOptimistic(ctx context.Context, next protocol.ReviewItemRecord, expectedVersion int64) (protocol.ReviewItemRecord, error)
+
+	SaveConversation(ctx context.Context, c protocol.ChatConversationRecord) error
+	ListConversations(ctx context.Context, projectID string) ([]protocol.ChatConversationRecord, error)
+	AppendChatMessage(ctx context.Context, m protocol.ChatMessageRecord) error
+	ListChatMessages(ctx context.Context, conversationID string) ([]protocol.ChatMessageRecord, error)
 }
 
-// Config holds application-level pairing and endpoint parameters for Service.
+// NodeDispatcher pushes assigned jobs or administrative control messages to live WebSocket worker sessions.
+type NodeDispatcher interface {
+	DispatchJob(nodeID string, job protocol.JobRecord) bool
+	SendControl(nodeID string, ctrl protocol.NodeControlPayload) bool
+	BroadcastEvent(eventType string, payload any)
+}
+
+// Config holds application-level pairing, token signing, and endpoint parameters for Service.
 type Config struct {
 	HubName           string
 	DefaultEndpoints  []string
 	PagesBaseURL      string
 	CertThumbprint    string
+	TokenSecret       []byte
 	InviteTTL         time.Duration
+	JobLeaseTTL       time.Duration
 	MaxFailedAttempts int
 }
 
@@ -69,9 +107,12 @@ type InviteBundle struct {
 
 // Service implements TelaX Hub core use cases with explicit dependency injection.
 type Service struct {
-	repo Repository
-	cfg  Config
-	now  func() time.Time
+	repo       Repository
+	cfg        Config
+	signer     *auth.Signer
+	now        func() time.Time
+	dispatchMu sync.RWMutex
+	dispatcher NodeDispatcher
 }
 
 // NewService constructs a Hub application service.
@@ -79,16 +120,45 @@ func NewService(repo Repository, cfg Config) *Service {
 	if cfg.InviteTTL <= 0 {
 		cfg.InviteTTL = 10 * time.Minute
 	}
+	if cfg.JobLeaseTTL <= 0 {
+		cfg.JobLeaseTTL = 3 * time.Minute
+	}
 	if cfg.MaxFailedAttempts <= 0 {
 		cfg.MaxFailedAttempts = 5
 	}
 	if cfg.HubName == "" {
 		cfg.HubName = "TelaX-Studio-Hub"
 	}
+	secret := cfg.TokenSecret
+	if len(secret) == 0 {
+		secret = []byte("telax-default-studio-hmac-key-" + cfg.HubName)
+	}
 	return &Service{
-		repo: repo,
-		cfg:  cfg,
-		now:  func() time.Time { return time.Now().UTC() },
+		repo:   repo,
+		cfg:    cfg,
+		signer: auth.NewSigner(secret),
+		now:    func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// SetDispatcher attaches a live WebSocket multiplexer for immediate push dispatch and collaboration broadcasts.
+func (s *Service) SetDispatcher(d NodeDispatcher) {
+	s.dispatchMu.Lock()
+	s.dispatcher = d
+	s.dispatchMu.Unlock()
+}
+
+// Signer exposes the Hub's HMAC token signer for middleware and stream token verification.
+func (s *Service) Signer() *auth.Signer {
+	return s.signer
+}
+
+func (s *Service) emit(eventType string, payload any) {
+	s.dispatchMu.RLock()
+	d := s.dispatcher
+	s.dispatchMu.RUnlock()
+	if d != nil {
+		d.BroadcastEvent(eventType, payload)
 	}
 }
 
@@ -152,7 +222,7 @@ func (s *Service) CreateInvite(ctx context.Context, role platform.ComponentRole,
 	}, nil
 }
 
-// ExchangeInvite validates a 6-digit PIN against active sessions, enforces brute-force lockout, and registers the device.
+// ExchangeInvite validates a 6-digit PIN, enforces brute-force lockout, signs a token, and registers the device.
 func (s *Service) ExchangeInvite(ctx context.Context, req protocol.PairExchangeRequest) (protocol.PairExchangeResponse, error) {
 	pin, err := pairing.NormalizePIN(req.PIN)
 	if err != nil {
@@ -183,7 +253,6 @@ func (s *Service) ExchangeInvite(ctx context.Context, req protocol.PairExchangeR
 		}
 	}
 	if matched == nil {
-		// Increment failure counter on active sessions of matching role to prevent 6-digit brute-force scanning.
 		locked := false
 		for _, sess := range sessions {
 			if sess.Role != role {
@@ -220,6 +289,7 @@ func (s *Service) ExchangeInvite(ctx context.Context, req protocol.PairExchangeR
 			SeedingEnabled: req.NodeSpec.SeedingEnabled,
 			SeedingQuotaGB: req.NodeSpec.SeedingQuotaGB,
 			Capabilities:   req.NodeSpec.Capabilities,
+			InstalledPacks: req.NodeSpec.InstalledPacks,
 			GPUs:           req.NodeSpec.GPUs,
 			Online:         true,
 			LastSeenAt:     now,
@@ -227,17 +297,28 @@ func (s *Service) ExchangeInvite(ctx context.Context, req protocol.PairExchangeR
 		if err := s.repo.UpsertNode(ctx, node); err != nil {
 			return protocol.PairExchangeResponse{}, err
 		}
+		s.emit(protocol.WSHubFleetUpdate, node)
+	}
+
+	tok, err := s.signer.SignSession(auth.SessionClaims{
+		Subject:   deviceID,
+		DeviceID:  deviceID,
+		Role:      protocol.StudioRoleArtist,
+		ExpiresAt: now.Add(365 * 24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		return protocol.PairExchangeResponse{}, err
 	}
 
 	return protocol.PairExchangeResponse{
 		DeviceID:    deviceID,
 		HubName:     s.cfg.HubName,
-		AccessToken: randomHexID("tlx_tok", 24),
+		AccessToken: tok,
 		IssuedAt:    now,
 	}, nil
 }
 
-// HeartbeatNode refreshes a worker node's online status, GPU telemetry, and seeding settings.
+// HeartbeatNode refreshes a worker node's online status, GPU telemetry, and triggers queued job drain.
 func (s *Service) HeartbeatNode(ctx context.Context, reg protocol.NodeRegistration) (studio.ComputeNode, error) {
 	if reg.NodeID == "" {
 		return studio.ComputeNode{}, errs.New(errs.CodeInvalidArgument, "node_id is required")
@@ -245,28 +326,108 @@ func (s *Service) HeartbeatNode(ctx context.Context, reg protocol.NodeRegistrati
 	if !platform.IsSupported(platform.RoleNode, reg.OS, reg.Arch) {
 		return studio.ComputeNode{}, errs.New(errs.CodeInvalidArgument, "unsupported node target: "+reg.OS+"-"+reg.Arch)
 	}
+	existing, exists, _ := s.repo.GetNode(ctx, reg.NodeID)
+	activeJobs := 0
+	if exists {
+		activeJobs = existing.ActiveJobs
+	}
 	node := studio.ComputeNode{
 		ID:             reg.NodeID,
-		Name:           firstNonEmpty(reg.Name, reg.NodeID),
+		Name:           firstNonEmpty(reg.Name, existing.Name, reg.NodeID),
 		OS:             reg.OS,
 		Arch:           reg.Arch,
-		P2PEndpoint:    reg.P2PEndpoint,
+		P2PEndpoint:    firstNonEmpty(reg.P2PEndpoint, existing.P2PEndpoint),
 		SeedingEnabled: reg.SeedingEnabled,
 		SeedingQuotaGB: reg.SeedingQuotaGB,
 		Capabilities:   reg.Capabilities,
+		InstalledPacks: reg.InstalledPacks,
 		GPUs:           reg.GPUs,
+		ActiveJobs:     activeJobs,
 		Online:         true,
 		LastSeenAt:     s.now(),
 	}
 	if err := s.repo.UpsertNode(ctx, node); err != nil {
 		return studio.ComputeNode{}, err
 	}
+	s.emit(protocol.WSHubFleetUpdate, node)
+	s.DrainQueuedJobs(ctx)
 	return node, nil
+}
+
+// MarkNodeOffline marks a disconnected WebSocket node offline and immediately re-routes any leased jobs.
+func (s *Service) MarkNodeOffline(ctx context.Context, nodeID string) {
+	node, ok, err := s.repo.GetNode(ctx, nodeID)
+	if err != nil || !ok {
+		return
+	}
+	node.Online = false
+	node.ActiveJobs = 0
+	_ = s.repo.UpsertNode(ctx, node)
+	s.emit(protocol.WSHubFleetUpdate, node)
+
+	// Immediately fail-over any in-flight jobs leased to this disconnected node.
+	jobs, _ := s.repo.ListJobs(ctx)
+	for _, j := range jobs {
+		if j.AssignedNodeID == nodeID && j.Status == "running" {
+			j.AssignedNodeID = ""
+			j.Status = "queued"
+			j.LeaseUntil = nil
+			j.UpdatedAt = s.now()
+			_ = s.repo.SaveJob(ctx, j)
+			s.emit(protocol.WSHubJobUpdate, j)
+		}
+	}
+	s.DrainQueuedJobs(ctx)
 }
 
 // ListNodes returns the registered studio compute fleet.
 func (s *Service) ListNodes(ctx context.Context) ([]studio.ComputeNode, error) {
 	return s.repo.ListNodes(ctx)
+}
+
+// ControlNode sends an administrative instruction (free_vram, install_pack, toggle_seeding) to a worker node.
+func (s *Service) ControlNode(ctx context.Context, ctrl protocol.NodeControlPayload) error {
+	node, ok, err := s.repo.GetNode(ctx, ctrl.NodeID)
+	if err != nil || !ok {
+		return errs.New(errs.CodeNotFound, "target node not found")
+	}
+	if ctrl.Action == "toggle_seeding" && ctrl.SeedingEnabled != nil {
+		node.SeedingEnabled = *ctrl.SeedingEnabled
+		_ = s.repo.UpsertNode(ctx, node)
+		s.emit(protocol.WSHubFleetUpdate, node)
+	}
+	if ctrl.Action == "install_pack" && ctrl.PackID != "" {
+		for _, pk := range protocol.StandardCapabilityPacks() {
+			if pk.ID == ctrl.PackID {
+				node.InstalledPacks = appendUnique(node.InstalledPacks, pk.ID)
+				for _, c := range pk.ProvidesCaps {
+					node.Capabilities = appendUnique(node.Capabilities, c)
+				}
+				_ = s.repo.UpsertNode(ctx, node)
+				s.emit(protocol.WSHubFleetUpdate, node)
+			}
+		}
+	}
+	s.dispatchMu.RLock()
+	d := s.dispatcher
+	s.dispatchMu.RUnlock()
+	if d != nil {
+		d.SendControl(ctrl.NodeID, ctrl)
+	}
+	return nil
+}
+
+// CheckBlobs checks which SHA-256 digests already exist in the P2P swarm for 0-byte deduplication.
+func (s *Service) CheckBlobs(ctx context.Context, digests []string) (protocol.BlobCheckResponse, error) {
+	var res protocol.BlobCheckResponse
+	for _, dg := range digests {
+		if _, ok, err := s.repo.GetTrackedBlob(ctx, dg); err == nil && ok {
+			res.Existing = append(res.Existing, dg)
+		} else {
+			res.Missing = append(res.Missing, dg)
+		}
+	}
+	return res, nil
 }
 
 // AnnounceBlob registers a shared model or media asset seeded by a node in Hub's 0-byte P2P tracker.
@@ -287,7 +448,7 @@ func (s *Service) AnnounceBlob(ctx context.Context, req protocol.BlobAnnounceReq
 	return s.repo.UpsertBlobLocation(ctx, req, s.now())
 }
 
-// LocateBlob returns the chunk manifest and ranked online peer seeders for a SHA-256 digest.
+// LocateBlob returns the chunk manifest and ranked online peer seeders with signed stream tokens.
 func (s *Service) LocateBlob(ctx context.Context, sha256Hex string) (protocol.BlobLocateResponse, error) {
 	tb, ok, err := s.repo.GetTrackedBlob(ctx, sha256Hex)
 	if err != nil {
@@ -297,6 +458,7 @@ func (s *Service) LocateBlob(ctx context.Context, sha256Hex string) (protocol.Bl
 		return protocol.BlobLocateResponse{}, errs.New(errs.CodeNotFound, "blob sha256 not registered in studio tracker")
 	}
 
+	now := s.now()
 	var peers []protocol.PeerSource
 	for nodeID, loc := range tb.Locations {
 		node, exists, err := s.repo.GetNode(ctx, nodeID)
@@ -311,11 +473,12 @@ func (s *Service) LocateBlob(ctx context.Context, sha256Hex string) (protocol.Bl
 		if score < 10 {
 			score = 10
 		}
+		readTok, _ := s.signer.SignStream(sha256Hex, node.ID, now.Add(30*time.Minute))
 		peers = append(peers, protocol.PeerSource{
 			NodeID:      node.ID,
 			NodeName:    node.Name,
 			P2PEndpoint: ep,
-			ReadToken:   randomHexID("p2p", 12),
+			ReadToken:   readTok,
 			SpeedScore:  score,
 		})
 	}
@@ -331,53 +494,215 @@ func (s *Service) LocateBlob(ctx context.Context, sha256Hex string) (protocol.Bl
 	}, nil
 }
 
-// SubmitJob routes a generation task to either a pinned node or the best capable GPU node in the fleet.
+// SubmitJob routes a generation task to the best capable GPU node (or queues it if no node is immediately free).
 func (s *Service) SubmitJob(ctx context.Context, req protocol.JobSubmitRequest) (protocol.JobRecord, error) {
-	nodes, err := s.repo.ListNodes(ctx)
+	now := s.now()
+	rec := protocol.JobRecord{
+		JobID:          randomHexID("job", 8),
+		ProjectID:      firstNonEmpty(req.ProjectID, "proj_default"),
+		BatchID:        req.BatchID,
+		Scene:          firstNonEmpty(req.Scene, "video_swap"),
+		RequiredCaps:   req.RequiredCaps,
+		MinVRAMMB:      req.MinVRAMMB,
+		PinnedNodeID:   req.PinnedNodeID,
+		Priority:       req.Priority,
+		Status:         "queued",
+		ParametersJSON: req.ParametersJSON,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+
+	chosen, err := s.pickBestNode(ctx, rec)
 	if err != nil {
 		return protocol.JobRecord{}, err
 	}
+	leaseExp := now.Add(s.cfg.JobLeaseTTL)
+	rec.AssignedNodeID = chosen.ID
+	rec.Status = "running"
+	rec.LeaseUntil = &leaseExp
 
+	chosen.ActiveJobs++
+	_ = s.repo.UpsertNode(ctx, chosen)
+	if err := s.repo.SaveJob(ctx, rec); err != nil {
+		return protocol.JobRecord{}, err
+	}
+
+	s.dispatchMu.RLock()
+	d := s.dispatcher
+	s.dispatchMu.RUnlock()
+	if d != nil {
+		d.DispatchJob(chosen.ID, rec)
+		d.BroadcastEvent(protocol.WSHubJobUpdate, rec)
+	}
+	return rec, nil
+}
+
+func (s *Service) pickBestNode(ctx context.Context, rec protocol.JobRecord) (studio.ComputeNode, error) {
+	nodes, err := s.repo.ListNodes(ctx)
+	if err != nil {
+		return studio.ComputeNode{}, err
+	}
 	var candidates []studio.ComputeNode
 	for _, n := range nodes {
-		if req.PinnedNodeID != "" && n.ID != req.PinnedNodeID {
+		if rec.PinnedNodeID != "" && n.ID != rec.PinnedNodeID {
 			continue
 		}
-		if n.Supports(req.RequiredCaps, req.MinVRAMMB) {
+		if n.Supports(rec.RequiredCaps, rec.MinVRAMMB) {
 			candidates = append(candidates, n)
 		}
 	}
 	if len(candidates) == 0 {
-		return protocol.JobRecord{}, errs.New(errs.CodeNoCapableNode, "no online GPU node matches required capabilities and VRAM")
+		return studio.ComputeNode{}, errs.New(errs.CodeNoCapableNode, "no online GPU node matches required capabilities and VRAM")
 	}
-
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].ActiveJobs != candidates[j].ActiveJobs {
 			return candidates[i].ActiveJobs < candidates[j].ActiveJobs
 		}
 		return candidates[i].MaxFreeVRAMMB() > candidates[j].MaxFreeVRAMMB()
 	})
-	chosen := candidates[0]
-	chosen.ActiveJobs++
-	_ = s.repo.UpsertNode(ctx, chosen)
+	return candidates[0], nil
+}
 
-	rec := protocol.JobRecord{
-		JobID:          randomHexID("job", 8),
-		ProjectID:      firstNonEmpty(req.ProjectID, "default"),
-		Scene:          req.Scene,
-		RequiredCaps:   req.RequiredCaps,
-		MinVRAMMB:      req.MinVRAMMB,
-		PinnedNodeID:   req.PinnedNodeID,
-		AssignedNodeID: chosen.ID,
-		Priority:       req.Priority,
-		Status:         "running",
-		ParametersJSON: req.ParametersJSON,
-		CreatedAt:      s.now(),
+// DrainQueuedJobs assigns any queued or lease-expired jobs onto online capable nodes.
+func (s *Service) DrainQueuedJobs(ctx context.Context) {
+	jobs, err := s.repo.ListJobs(ctx)
+	if err != nil {
+		return
 	}
-	if err := s.repo.SaveJob(ctx, rec); err != nil {
-		return protocol.JobRecord{}, err
+	now := s.now()
+	for _, j := range jobs {
+		expired := j.Status == "running" && j.LeaseUntil != nil && now.After(*j.LeaseUntil)
+		if j.Status != "queued" && !expired {
+			continue
+		}
+		chosen, err := s.pickBestNode(ctx, j)
+		if err != nil {
+			continue
+		}
+		leaseExp := now.Add(s.cfg.JobLeaseTTL)
+		j.AssignedNodeID = chosen.ID
+		j.Status = "running"
+		j.LeaseUntil = &leaseExp
+		j.UpdatedAt = now
+		chosen.ActiveJobs++
+		_ = s.repo.UpsertNode(ctx, chosen)
+		_ = s.repo.SaveJob(ctx, j)
+
+		s.dispatchMu.RLock()
+		d := s.dispatcher
+		s.dispatchMu.RUnlock()
+		if d != nil {
+			d.DispatchJob(chosen.ID, j)
+			d.BroadcastEvent(protocol.WSHubJobUpdate, j)
+		}
 	}
-	return rec, nil
+}
+
+// ReportJobProgress updates job percentage, compiled CLI string, and extends the worker lease.
+func (s *Service) ReportJobProgress(ctx context.Context, p protocol.JobProgressPayload) error {
+	job, ok, err := s.repo.GetJob(ctx, p.JobID)
+	if err != nil || !ok {
+		return errs.New(errs.CodeNotFound, "job not found")
+	}
+	now := s.now()
+	leaseExp := now.Add(s.cfg.JobLeaseTTL)
+	job.ProgressPct = p.ProgressPct
+	if p.Command != "" {
+		job.Command = p.Command
+	}
+	job.LeaseUntil = &leaseExp
+	job.UpdatedAt = now
+	if err := s.repo.SaveJob(ctx, job); err != nil {
+		return err
+	}
+	s.emit(protocol.WSHubJobUpdate, job)
+	return nil
+}
+
+// CompleteJob registers output + L2 WebP derivatives in the P2P tracker, indexes the L1 asset, and updates batch progress.
+func (s *Service) CompleteJob(ctx context.Context, done protocol.JobCompletePayload) (protocol.AssetRecord, error) {
+	job, ok, err := s.repo.GetJob(ctx, done.JobID)
+	if err != nil || !ok {
+		return protocol.AssetRecord{}, errs.New(errs.CodeNotFound, "job not found")
+	}
+	if err := s.AnnounceBlob(ctx, done.RawBlob); err != nil {
+		return protocol.AssetRecord{}, err
+	}
+	var thumbSHA, scrubSHA string
+	if done.ThumbBlob != nil && done.ThumbBlob.Manifest.BlobSHA256 != "" {
+		_ = s.AnnounceBlob(ctx, *done.ThumbBlob)
+		thumbSHA = done.ThumbBlob.Manifest.BlobSHA256
+	}
+	if done.ScrubBlob != nil && done.ScrubBlob.Manifest.BlobSHA256 != "" {
+		_ = s.AnnounceBlob(ctx, *done.ScrubBlob)
+		scrubSHA = done.ScrubBlob.Manifest.BlobSHA256
+	}
+
+	now := s.now()
+	asset := protocol.AssetRecord{
+		ID:             randomHexID("ast", 8),
+		ProjectID:      job.ProjectID,
+		Name:           firstNonEmpty(done.LogicalName, done.RawBlob.LogicalName),
+		CreatorID:      job.SubmitterID,
+		ExecutedNodeID: done.NodeID,
+		Scene:          job.Scene,
+		BlobSHA256:     done.RawBlob.Manifest.BlobSHA256,
+		ThumbSHA256:    thumbSHA,
+		ScrubSHA256:    scrubSHA,
+		Meta:           done.Meta,
+		Params:         done.ResolvedParams,
+		Command:        firstNonEmpty(done.Command, job.Command),
+		CreatedAt:      now,
+	}
+	s.hydrateAssetURLs(&asset)
+	if err := s.repo.SaveAsset(ctx, asset); err != nil {
+		return protocol.AssetRecord{}, err
+	}
+
+	job.Status = "succeeded"
+	job.ProgressPct = 100
+	job.OutputAssetID = asset.ID
+	job.Command = asset.Command
+	job.LeaseUntil = nil
+	job.UpdatedAt = now
+	_ = s.repo.SaveJob(ctx, job)
+
+	if node, exists, _ := s.repo.GetNode(ctx, done.NodeID); exists {
+		if node.ActiveJobs > 0 {
+			node.ActiveJobs--
+		}
+		_ = s.repo.UpsertNode(ctx, node)
+	}
+	if job.BatchID != "" {
+		s.advanceBatchCounter(ctx, job.ProjectID, job.BatchID, true)
+	}
+
+	s.emit(protocol.WSHubJobUpdate, job)
+	s.emit(protocol.WSHubAssetAdded, asset)
+	return asset, nil
+}
+
+// FailJob records a terminal worker failure and updates batch counters.
+func (s *Service) FailJob(ctx context.Context, fail protocol.JobFailedPayload) error {
+	job, ok, err := s.repo.GetJob(ctx, fail.JobID)
+	if err != nil || !ok {
+		return errs.New(errs.CodeNotFound, "job not found")
+	}
+	job.Status = "failed"
+	job.ErrorMsg = fail.ErrorMsg
+	job.LeaseUntil = nil
+	job.UpdatedAt = s.now()
+	_ = s.repo.SaveJob(ctx, job)
+
+	if node, exists, _ := s.repo.GetNode(ctx, fail.NodeID); exists && node.ActiveJobs > 0 {
+		node.ActiveJobs--
+		_ = s.repo.UpsertNode(ctx, node)
+	}
+	if job.BatchID != "" {
+		s.advanceBatchCounter(ctx, job.ProjectID, job.BatchID, false)
+	}
+	s.emit(protocol.WSHubJobUpdate, job)
+	return nil
 }
 
 // ListJobs returns submitted jobs in reverse chronological order.
@@ -398,4 +723,13 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func appendUnique(slice []string, item string) []string {
+	for _, x := range slice {
+		if x == item {
+			return slice
+		}
+	}
+	return append(slice, item)
 }
