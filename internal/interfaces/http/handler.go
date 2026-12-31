@@ -23,6 +23,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -73,6 +74,7 @@ func NewGateway(svc *hub.Service, wsMux *hubws.Multiplexer, staticUIDir string) 
 	g.mux.HandleFunc("/api/v1/p2p/announce", g.handleBlobAnnounce)
 	g.mux.HandleFunc("/api/v1/p2p/locate/", g.handleBlobLocate)
 	g.mux.HandleFunc("/api/v1/media/", g.handleMediaStream)
+	g.mux.HandleFunc("/dl/", g.handleDownloadMirror)
 
 	// Assets, Jobs, Sharded Batches, ABCD Review & LLM Chat
 	g.mux.HandleFunc("/api/v1/assets", g.handleAssets)
@@ -332,6 +334,30 @@ func (g *Gateway) handleBlobLocate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, res)
+}
+
+// handleDownloadMirror serves cached installer artifacts over LAN (/dl/<artifact>) or redirects to the canonical GitHub Release.
+func (g *Gateway) handleDownloadMirror(w http.ResponseWriter, r *http.Request) {
+	art := filepath.Base(strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/dl/")))
+	if art == "" || art == "." || art == "/" || (!strings.HasPrefix(art, "telax-hub-") && !strings.HasPrefix(art, "telax-node-") && !strings.HasPrefix(art, "telax-client-")) {
+		http.Error(w, "invalid TelaX installer artifact name", http.StatusBadRequest)
+		return
+	}
+	candidates := []string{
+		filepath.Join("dist", art),
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".telax", "dl", art))
+	}
+	for _, localPath := range candidates {
+		if st, err := os.Stat(localPath); err == nil && !st.IsDir() && st.Size() > 0 {
+			w.Header().Set("Content-Disposition", `attachment; filename="`+art+`"`)
+			http.ServeFile(w, r, localPath)
+			return
+		}
+	}
+	target := "https://github.com/shezw/telax/releases/latest/download/" + art
+	http.Redirect(w, r, target, http.StatusTemporaryRedirect)
 }
 
 // handleMediaStream serves L2 WebP derivatives and L3 faststart HTTP 206 Range streams via zero-disk peer relay or signed direct redirect.
