@@ -1,18 +1,18 @@
 /*
-   telax-hub
-   internal/bootstrap/server.go    2026-12-31
+   telax-manager
+   internal/bootstrap/server.go    2027-01-01
     ______     __  __     ______     ______     __     __
    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
     \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
      \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
 
-   @link    : https://github.com/shezw/telax-hub
+   @link    : https://github.com/shezw/telax-manager
    @author  : shezw
    @email   : hello@shezw.com
 */
 
-// Package bootstrap wires PostgreSQL/file repositories, WS multiplexers, UDP discovery, and HTTP gateways.
+// Package bootstrap wires PostgreSQL/file repositories, WS multiplexers, UDP discovery, and HTTP gateways for TelaX Manager.
 package bootstrap
 
 import (
@@ -23,16 +23,16 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/shezw/telax-hub/internal/application/hub"
-	"github.com/shezw/telax-hub/internal/infrastructure/persistence"
-	hubhttp "github.com/shezw/telax-hub/internal/interfaces/http"
-	"github.com/shezw/telax-hub/internal/interfaces/udp"
-	hubws "github.com/shezw/telax-hub/internal/interfaces/ws"
+	"github.com/shezw/telax-manager/internal/application/hub"
+	"github.com/shezw/telax-manager/internal/infrastructure/persistence"
+	hubhttp "github.com/shezw/telax-manager/internal/interfaces/http"
+	"github.com/shezw/telax-manager/internal/interfaces/udp"
+	hubws "github.com/shezw/telax-manager/internal/interfaces/ws"
 	"github.com/shezw/telax-proto/netutil"
 	"github.com/shezw/telax-proto/pairing"
 )
 
-// Options configures a bootstrapped Hub runtime instance.
+// Options configures a bootstrapped TelaX Manager runtime instance.
 type Options struct {
 	HubName      string
 	ListenAddr   string
@@ -45,7 +45,7 @@ type Options struct {
 	StaticUIDir  string
 }
 
-// App bundles the assembled Hub service, WebSocket multiplexer, and HTTP server.
+// App bundles the assembled Manager service, WebSocket multiplexer, and HTTP server.
 type App struct {
 	Service        *hub.Service
 	WSMux          *hubws.Multiplexer
@@ -57,7 +57,7 @@ type App struct {
 // NewApp wires dependencies explicitly without global singletons.
 func NewApp(ctx context.Context, opts Options) (*App, error) {
 	if opts.HubName == "" {
-		opts.HubName = "TelaX-Studio-Hub"
+		opts.HubName = "TelaX-Manager"
 	}
 	if opts.ListenAddr == "" {
 		opts.ListenAddr = "0.0.0.0:" + netutil.DefaultHubPort
@@ -102,7 +102,6 @@ func NewApp(ctx context.Context, opts Options) (*App, error) {
 		}()
 	}
 
-	// Background lease-expiry recovery loop every 15s.
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()

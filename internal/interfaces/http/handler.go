@@ -1,18 +1,18 @@
 /*
-   telax-hub
-   internal/interfaces/http/handler.go    2026-12-31
+   telax-manager
+   internal/interfaces/http/handler.go    2027-01-01
     ______     __  __     ______     ______     __     __
    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
     \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
      \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
 
-   @link    : https://github.com/shezw/telax-hub
+   @link    : https://github.com/shezw/telax-manager
    @author  : shezw
    @email   : hello@shezw.com
 */
 
-// Package http exposes TelaX Hub REST, RBAC, WebSocket, and 4-tier HTTP 206 Range media gateway endpoints.
+// Package http exposes TelaX Manager IAM/ACL, 30-day Auth, Node Fleet, WebSocket, and P2P HTTP 206 Range gateway endpoints.
 package http
 
 import (
@@ -21,8 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,9 +30,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/shezw/telax-hub/internal/application/hub"
-	"github.com/shezw/telax-hub/internal/infrastructure/persistence"
-	hubws "github.com/shezw/telax-hub/internal/interfaces/ws"
+	"github.com/shezw/telax-manager/internal/application/hub"
+	"github.com/shezw/telax-manager/internal/infrastructure/persistence"
+	hubws "github.com/shezw/telax-manager/internal/interfaces/ws"
 	"github.com/shezw/telax-proto/auth"
 	"github.com/shezw/telax-proto/autostart"
 	"github.com/shezw/telax-proto/errs"
@@ -40,7 +40,7 @@ import (
 	"github.com/shezw/telax-proto/protocol"
 )
 
-// Gateway wraps the Hub application service, WS multiplexer, and optional static UI directory.
+// Gateway wraps the Manager application service, WS multiplexer, and dedicated Manager Admin Console UI.
 type Gateway struct {
 	svc        *hub.Service
 	wsMux      *hubws.Multiplexer
@@ -49,8 +49,8 @@ type Gateway struct {
 	dataDir    string
 }
 
-// NewGateway constructs a REST + WS + 4-Tier Media Range gateway with all v1 routes registered.
-func NewGateway(svc *hub.Service, wsMux *hubws.Multiplexer, staticUIDir string, dataDirs ...string) *Gateway {
+// NewGateway constructs a REST + IAM/ACL + WS + 4-Tier Media Range gateway with all v2 routes registered.
+func NewGateway(svc *hub.Service, wsMux *hubws.Multiplexer, _ string, dataDirs ...string) *Gateway {
 	dataDir := ""
 	if len(dataDirs) > 0 {
 		dataDir = dataDirs[0]
@@ -63,14 +63,33 @@ func NewGateway(svc *hub.Service, wsMux *hubws.Multiplexer, staticUIDir string, 
 		dataDir:    dataDir,
 	}
 
-	// Health, System Autostart, Auth & RBAC Projects
+	// Health & OS Boot Autostart
 	g.mux.HandleFunc("/api/v1/health", g.handleHealth)
 	g.mux.HandleFunc("/api/v1/system/autostart", g.handleAutostart)
-	g.mux.HandleFunc("/api/v1/auth/login", g.handleLogin)
-	g.mux.HandleFunc("/api/v1/auth/users", g.handleUsers)
-	g.mux.HandleFunc("/api/v1/projects", g.handleProjects)
 
-	// Pairing, Fleet & Capability Packs
+	// Account Registration, Login, 30-Day Keep-Alive & Automatic Sliding Renewal
+	g.mux.HandleFunc("/api/v1/auth/policy", g.handlePublicAuthPolicy)
+	g.mux.HandleFunc("/api/v1/auth/register", g.handleAuthRegister)
+	g.mux.HandleFunc("/api/v1/auth/login", g.handleAuthLogin)
+	g.mux.HandleFunc("/api/v1/auth/renew", g.handleAuthRenew)
+	g.mux.HandleFunc("/api/v1/auth/logout", g.handleAuthLogout)
+	g.mux.HandleFunc("/api/v1/auth/me", g.handleAuthMe)
+	g.mux.HandleFunc("/api/v1/auth/users", g.handleUsersList)
+
+	// Admin IAM (Multi-Identity Accounts, Permissions, Sessions & Policy)
+	g.mux.HandleFunc("/api/v1/admin/users", g.handleAdminUsers)
+	g.mux.HandleFunc("/api/v1/admin/policy", g.handleAdminPolicy)
+	g.mux.HandleFunc("/api/v1/admin/sessions", g.handleAdminSessions)
+
+	// Public Shared Resources, Per-User Manual ACLs & Node Ceiling Proxy
+	g.mux.HandleFunc("/api/v1/resources", g.handleResources)
+	g.mux.HandleFunc("/api/v1/admin/resources/acl", g.handleAdminResourceACL)
+	g.mux.HandleFunc("/api/v1/resources/download", g.handleResourceDownload)
+	g.mux.HandleFunc("/api/v1/resources/upload", g.handleResourceUpload)
+	g.mux.HandleFunc("/api/v1/resources/files", g.handleResourceDeleteFile)
+
+	// Projects, Pairing, Compute Fleet & Capability Packs
+	g.mux.HandleFunc("/api/v1/projects", g.handleProjects)
 	g.mux.HandleFunc("/api/v1/invites", g.handleInvites)
 	g.mux.HandleFunc("/api/v1/pairing/exchange", g.handlePairExchange)
 	g.mux.HandleFunc("/api/v1/nodes", g.handleNodes)
@@ -97,23 +116,24 @@ func NewGateway(svc *hub.Service, wsMux *hubws.Multiplexer, staticUIDir string, 
 	g.mux.HandleFunc("/api/v1/chats", g.handleChats)
 	g.mux.HandleFunc("/api/v1/chats/messages", g.handleChatMessages)
 
-	// Bidirectional WebSocket Endpoints
 	if wsMux != nil {
 		g.mux.HandleFunc("/api/v1/ws/node", wsMux.HandleNodeWS)
 		g.mux.HandleFunc("/api/v1/ws/client", wsMux.HandleClientWS)
 	}
 
-	// Dedicated Graphical Server Console (/console) + Embedded Full Studio Workbench (/)
-	g.mux.HandleFunc("/console", g.handleHubConsole)
-	if staticUIDir != "" {
-		g.mux.Handle("/", http.FileServer(http.Dir(staticUIDir)))
-	} else if subFS, err := fs.Sub(embeddedStudioUI, "webui"); err == nil {
-		g.mux.Handle("/", http.FileServer(http.FS(subFS)))
-	}
+	// Dedicated TelaX Manager Control Plane UI (strictly separated from Client Creation Workbench!)
+	g.mux.HandleFunc("/console", g.handleManagerConsole)
+	g.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		g.handleManagerConsole(w, r)
+	})
 	return g
 }
 
-// ServeHTTP applies CORS, request-ID propagation, and dispatches routes.
+// ServeHTTP applies CORS, sliding renewal header exposure, request-ID propagation, and route dispatch.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
 	if reqID == "" {
@@ -123,9 +143,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Request-ID", reqID)
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, Range")
-	w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, X-Request-ID")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-TelaX-Local-Console, Range")
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length, X-Request-ID, X-TelaX-Renewed-Token, X-TelaX-Session-Expires")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -133,26 +153,59 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mux.ServeHTTP(w, r)
 }
 
-func (g *Gateway) callerClaims(r *http.Request) auth.SessionClaims {
+func extractRawToken(r *http.Request) string {
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(hdr, "Bearer ") {
-		tok := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
-		if c, err := g.svc.Signer().VerifySession(tok, time.Now().UTC()); err == nil {
-			return c
-		}
+		return strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
 	}
-	if roleParam := strings.TrimSpace(r.Header.Get("X-Studio-Role")); roleParam != "" {
-		return auth.SessionClaims{Subject: "usr_" + roleParam, Username: roleParam, Role: protocol.StudioRole(roleParam)}
-	}
-	return auth.SessionClaims{Subject: "usr_owner", Username: "owner", Role: protocol.StudioRoleOwner}
+	return strings.TrimSpace(r.URL.Query().Get("token"))
 }
 
-func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
+func isLoopbackAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// requireCaller authenticates Bearer session tokens (performing automatic 30-day sliding renewal) or local 127.0.0.1 Manager console access.
+func (g *Gateway) requireCaller(w http.ResponseWriter, r *http.Request) (protocol.UserRecord, auth.SessionClaims, error) {
+	tok := extractRawToken(r)
+	if tok != "" {
+		now := time.Now().UTC()
+		claims, err := g.svc.Signer().VerifySession(tok, now)
+		if err != nil {
+			return protocol.UserRecord{}, auth.SessionClaims{}, err
+		}
+		u, err := g.svc.ResolveCaller(r.Context(), claims)
+		if err != nil {
+			return protocol.UserRecord{}, auth.SessionClaims{}, err
+		}
+		if renewedTok, exp, ok := g.svc.MaybeSlidingRenew(r.Context(), tok, claims); ok {
+			w.Header().Set("X-TelaX-Renewed-Token", renewedTok)
+			w.Header().Set("X-TelaX-Session-Expires", exp.Format(time.RFC3339))
+		}
+		return u, claims, nil
+	}
+	if r.Header.Get("X-TelaX-Local-Console") == "1" && isLoopbackAddr(r.RemoteAddr) {
+		admin := g.svc.LocalConsoleAdmin(r.Context())
+		return admin, auth.SessionClaims{Subject: admin.ID, Username: admin.Username, Roles: admin.EffectiveRoles()}, nil
+	}
+	return protocol.UserRecord{}, auth.SessionClaims{}, errs.New(errs.CodeUnauthorized, "未登录或 30 天会话已过期，请先登录 TelaX 账户")
+}
+
+func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	osName, archName := platform.NormalizeGoRuntime(runtime.GOOS, runtime.GOARCH)
-	hubName, endpoints := g.svc.HubMeta()
+	mgrName, endpoints := g.svc.HubMeta()
 	writeOK(w, map[string]any{
-		"service":       "telax-hub",
-		"hub_name":      hubName,
+		"service":       "telax-manager",
+		"manager_name":  mgrName,
+		"hub_name":      mgrName,
 		"endpoints":     endpoints,
 		"pid":           os.Getpid(),
 		"data_dir":      g.dataDir,
@@ -162,10 +215,10 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (g *Gateway) handleHubConsole(w http.ResponseWriter, _ *http.Request) {
+func (g *Gateway) handleManagerConsole(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, hubConsoleHTML)
+	_, _ = io.WriteString(w, managerUIHTML)
 }
 
 func (g *Gateway) handleAutostart(w http.ResponseWriter, r *http.Request) {
@@ -176,13 +229,22 @@ func (g *Gateway) handleAutostart(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		st, err := mgr.Query("hub")
+		st, err := mgr.Query("manager")
 		if err != nil {
 			writeErr(w, errs.Wrap(errs.CodeInternal, "query autostart", err))
 			return
 		}
 		writeOK(w, st)
 	case http.MethodPost:
+		caller, _, err := g.requireCaller(w, r)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		if !auth.UserCan(caller, auth.ActionManageNodes) && !auth.UserCan(caller, auth.ActionManageUsers) {
+			writeErr(w, errs.New(errs.CodeForbidden, "仅管理员或算力运维身份可修改开机自启服务"))
+			return
+		}
 		var dto struct {
 			Enabled bool `json:"enabled"`
 		}
@@ -193,13 +255,13 @@ func (g *Gateway) handleAutostart(w http.ResponseWriter, r *http.Request) {
 		var st autostart.Status
 		if dto.Enabled {
 			st, err = mgr.Enable(autostart.Spec{
-				ID:          "hub",
-				DisplayName: "TelaX Hub Server",
+				ID:          "manager",
+				DisplayName: "TelaX Manager Server",
 				Args:        []string{"serve", "--headless"},
 				WorkDir:     g.dataDir,
 			})
 		} else {
-			st, err = mgr.Disable("hub")
+			st, err = mgr.Disable("manager")
 		}
 		if err != nil {
 			writeErr(w, errs.Wrap(errs.CodeInternal, "update autostart", err))
@@ -211,37 +273,15 @@ func (g *Gateway) handleAutostart(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *Gateway) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeErr(w, errs.New(errs.CodeInvalidArgument, "POST required"))
-		return
-	}
-	var body struct {
-		Username string `json:"username"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	res, err := g.svc.Login(r.Context(), body.Username)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeOK(w, res)
-}
-
-func (g *Gateway) handleUsers(w http.ResponseWriter, r *http.Request) {
-	users, err := g.svc.ListUsers(r.Context())
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeOK(w, users)
-}
-
 func (g *Gateway) handleProjects(w http.ResponseWriter, r *http.Request) {
-	claims := g.callerClaims(r)
+	caller, _, err := g.requireCaller(w, r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
-		projs, err := g.svc.ListProjects(r.Context(), claims.Subject, claims.Role)
+		projs, err := g.svc.ListProjectsForCaller(r.Context(), caller)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -253,7 +293,7 @@ func (g *Gateway) handleProjects(w http.ResponseWriter, r *http.Request) {
 			Name string `json:"name"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&dto)
-		p, err := g.svc.CreateProject(r.Context(), claims.Subject, claims.Role, dto.Slug, dto.Name)
+		p, err := g.svc.CreateProjectForCaller(r.Context(), caller, dto.Slug, dto.Name)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -267,6 +307,19 @@ func (g *Gateway) handleProjects(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) handleInvites(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, errs.New(errs.CodeInvalidArgument, "POST required"))
+		return
+	}
+	caller, _, err := g.requireCaller(w, r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !auth.UserCan(caller, auth.ActionManageNodes) && !auth.UserCan(caller, auth.ActionManageUsers) {
+		writeErr(w, errs.NewWithDetail(
+			errs.CodeForbidden,
+			"权限不足：仅管理员或算力运维身份可签发设备配对与成员邀请口令",
+			map[string]any{"required_action": string(auth.ActionManageNodes), "user_roles": caller.EffectiveRoles()},
+		))
 		return
 	}
 	var dto struct {
@@ -311,6 +364,10 @@ func (g *Gateway) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleNodes(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := g.requireCaller(w, r); err != nil {
+		writeErr(w, err)
+		return
+	}
 	nodes, err := g.svc.ListNodes(r.Context())
 	if err != nil {
 		writeErr(w, err)
@@ -342,9 +399,17 @@ func (g *Gateway) handleNodeControl(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errs.New(errs.CodeInvalidArgument, "POST required"))
 		return
 	}
-	claims := g.callerClaims(r)
-	if !auth.Can(claims.Role, auth.ActionManageNodes) && claims.Role != protocol.StudioRoleDirector {
-		writeErr(w, errs.New(errs.CodeForbidden, "insufficient role permission for node control"))
+	caller, _, err := g.requireCaller(w, r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !auth.UserCan(caller, auth.ActionManageNodes) && !auth.CanAny(caller.EffectiveRoles(), auth.ActionLockFinalA) {
+		writeErr(w, errs.NewWithDetail(
+			errs.CodeForbidden,
+			"权限不足：当前账户无权执行节点显存释放或能力包控制 (需 nodes:manage 权限)",
+			map[string]any{"required_action": string(auth.ActionManageNodes), "user_roles": caller.EffectiveRoles()},
+		))
 		return
 	}
 	var ctrl protocol.NodeControlPayload
@@ -408,10 +473,13 @@ func (g *Gateway) handleBlobLocate(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, res)
 }
 
-// handleDownloadMirror serves cached installer artifacts over LAN (/dl/<artifact>) or redirects to the canonical GitHub Release.
 func (g *Gateway) handleDownloadMirror(w http.ResponseWriter, r *http.Request) {
 	art := filepath.Base(strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/dl/")))
-	if art == "" || art == "." || art == "/" || (!strings.HasPrefix(art, "telax-hub-") && !strings.HasPrefix(art, "telax-node-") && !strings.HasPrefix(art, "telax-client-")) {
+	validPrefix := strings.HasPrefix(art, "telax-manager-") ||
+		strings.HasPrefix(art, "telax-hub-") ||
+		strings.HasPrefix(art, "telax-node-") ||
+		strings.HasPrefix(art, "telax-client-")
+	if art == "" || art == "." || art == "/" || !validPrefix {
 		http.Error(w, "invalid TelaX installer artifact name", http.StatusBadRequest)
 		return
 	}
@@ -432,7 +500,6 @@ func (g *Gateway) handleDownloadMirror(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target, http.StatusTemporaryRedirect)
 }
 
-// handleMediaStream serves L2 WebP derivatives and L3 faststart HTTP 206 Range streams via zero-disk peer relay or signed direct redirect.
 func (g *Gateway) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	sha := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/media/"))
 	loc, err := g.svc.LocateBlob(r.Context(), sha)
@@ -487,6 +554,10 @@ func (g *Gateway) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) handleAssets(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if _, _, err := g.requireCaller(w, r); err != nil {
+			writeErr(w, err)
+			return
+		}
 		list, err := g.svc.ListAssets(r.Context(), r.URL.Query().Get("project_id"))
 		if err != nil {
 			writeErr(w, err)
@@ -511,6 +582,10 @@ func (g *Gateway) handleAssets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleAssetFavorite(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := g.requireCaller(w, r); err != nil {
+		writeErr(w, err)
+		return
+	}
 	var dto struct {
 		AssetID  string `json:"asset_id"`
 		Favorite bool   `json:"favorite"`
@@ -524,6 +599,11 @@ func (g *Gateway) handleAssetFavorite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleJobs(w http.ResponseWriter, r *http.Request) {
+	caller, _, err := g.requireCaller(w, r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		jobs, err := g.svc.ListJobs(r.Context())
@@ -538,7 +618,7 @@ func (g *Gateway) handleJobs(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, errs.Wrap(errs.CodeInvalidArgument, "invalid json body", err))
 			return
 		}
-		rec, err := g.svc.SubmitJob(r.Context(), req)
+		rec, err := g.svc.SubmitJobForCaller(r.Context(), caller, req)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -550,7 +630,11 @@ func (g *Gateway) handleJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleBatches(w http.ResponseWriter, r *http.Request) {
-	claims := g.callerClaims(r)
+	caller, _, err := g.requireCaller(w, r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		list, err := g.svc.ListBatches(r.Context(), r.URL.Query().Get("project_id"))
@@ -565,7 +649,7 @@ func (g *Gateway) handleBatches(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, errs.Wrap(errs.CodeInvalidArgument, "invalid json body", err))
 			return
 		}
-		b, err := g.svc.SubmitShardedBatch(r.Context(), claims.Role, req)
+		b, err := g.svc.SubmitShardedBatchForCaller(r.Context(), caller, req)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -577,6 +661,11 @@ func (g *Gateway) handleBatches(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handlePipelines(w http.ResponseWriter, r *http.Request) {
+	caller, _, err := g.requireCaller(w, r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		list, err := g.svc.ListReviewPipelines(r.Context(), r.URL.Query().Get("project_id"))
@@ -586,6 +675,14 @@ func (g *Gateway) handlePipelines(w http.ResponseWriter, r *http.Request) {
 		}
 		writeOK(w, list)
 	case http.MethodPost:
+		if !auth.UserCan(caller, auth.ActionGradeReview) {
+			writeErr(w, errs.NewWithDetail(
+				errs.CodeForbidden,
+				"权限不足：当前账户无权创建 ABCD 审查流水线",
+				map[string]any{"required_action": string(auth.ActionGradeReview), "user_roles": caller.EffectiveRoles()},
+			))
+			return
+		}
 		var dto struct {
 			ProjectID   string   `json:"project_id"`
 			Name        string   `json:"name"`
@@ -605,6 +702,10 @@ func (g *Gateway) handlePipelines(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handlePipelineItems(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := g.requireCaller(w, r); err != nil {
+		writeErr(w, err)
+		return
+	}
 	items, err := g.svc.GetReviewPipelineItems(r.Context(), r.URL.Query().Get("pipeline_id"))
 	if err != nil {
 		writeErr(w, err)
@@ -618,14 +719,18 @@ func (g *Gateway) handlePipelineGrade(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errs.New(errs.CodeInvalidArgument, "POST required"))
 		return
 	}
-	claims := g.callerClaims(r)
+	caller, _, err := g.requireCaller(w, r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	itemID := r.URL.Query().Get("item_id")
 	var req protocol.GradeShotRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, errs.Wrap(errs.CodeInvalidArgument, "invalid json body", err))
 		return
 	}
-	updated, err := g.svc.GradeReviewShot(r.Context(), claims.Role, itemID, req)
+	updated, err := g.svc.GradeReviewShotForCaller(r.Context(), caller, itemID, req)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -634,6 +739,10 @@ func (g *Gateway) handlePipelineGrade(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handlePipelineExport(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := g.requireCaller(w, r); err != nil {
+		writeErr(w, err)
+		return
+	}
 	rep, err := g.svc.ExportReviewAgentReport(r.Context(), r.URL.Query().Get("pipeline_id"))
 	if err != nil {
 		writeErr(w, err)
@@ -643,6 +752,10 @@ func (g *Gateway) handlePipelineExport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleChats(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := g.requireCaller(w, r); err != nil {
+		writeErr(w, err)
+		return
+	}
 	list, err := g.svc.ListChatConversations(r.Context(), r.URL.Query().Get("project_id"))
 	if err != nil {
 		writeErr(w, err)
@@ -652,6 +765,11 @@ func (g *Gateway) handleChats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleChatMessages(w http.ResponseWriter, r *http.Request) {
+	caller, _, err := g.requireCaller(w, r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		msgs, err := g.svc.ListChatMessages(r.Context(), r.URL.Query().Get("conversation_id"))
@@ -668,7 +786,7 @@ func (g *Gateway) handleChatMessages(w http.ResponseWriter, r *http.Request) {
 			Content        string `json:"content"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&dto)
-		conv, msgs, err := g.svc.SendChatMessage(r.Context(), dto.ProjectID, dto.ConversationID, dto.Title, dto.Content)
+		conv, msgs, err := g.svc.SendChatMessageForCaller(r.Context(), caller, dto.ProjectID, dto.ConversationID, dto.Title, dto.Content)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -694,17 +812,19 @@ func writeErr(w http.ResponseWriter, err error) {
 	var appErr *errs.AppError
 	code := errs.CodeInternal
 	msg := err.Error()
+	var detail map[string]any
 	status := http.StatusInternalServerError
 
 	if errors.As(err, &appErr) {
 		code = appErr.Code
 		msg = appErr.Message
+		detail = appErr.Detail
 		switch code {
 		case errs.CodeInvalidArgument, errs.CodeRangeInvalid:
 			status = http.StatusBadRequest
 		case errs.CodeUnauthorized, errs.CodePairingExpired:
 			status = http.StatusUnauthorized
-		case errs.CodeForbidden, errs.CodePairingLocked:
+		case errs.CodeForbidden, errs.CodeNodeCeilingBlocked, errs.CodeAccountDisabled, errs.CodePairingLocked:
 			status = http.StatusForbidden
 		case errs.CodeNotFound:
 			status = http.StatusNotFound
@@ -720,6 +840,7 @@ func writeErr(w http.ResponseWriter, err error) {
 	_ = json.NewEncoder(w).Encode(errs.Envelope{
 		Code:      code,
 		Msg:       msg,
+		Detail:    detail,
 		RequestID: w.Header().Get("X-Request-ID"),
 	})
 }

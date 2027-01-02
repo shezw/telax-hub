@@ -1,13 +1,13 @@
 /*
-   telax-hub
-   internal/application/hub/collab.go    2026-12-31
+   telax-manager
+   internal/application/hub/collab.go    2027-01-01
     ______     __  __     ______     ______     __     __
    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
     \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
      \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
 
-   @link    : https://github.com/shezw/telax-hub
+   @link    : https://github.com/shezw/telax-manager
    @author  : shezw
    @email   : hello@shezw.com
 */
@@ -27,53 +27,26 @@ import (
 	"github.com/shezw/telax-proto/protocol"
 )
 
-// LoginResult bundles a studio user record and signed session token.
-type LoginResult struct {
-	User  protocol.UserRecord `json:"user"`
-	Token string              `json:"token"`
-}
-
-// Login authenticates a studio member username and issues an RBAC-bearing session token.
-func (s *Service) Login(ctx context.Context, username string) (LoginResult, error) {
-	u, ok, err := s.repo.GetUserByUsername(ctx, strings.TrimSpace(username))
-	if err != nil {
-		return LoginResult{}, err
-	}
-	if !ok {
-		return LoginResult{}, errs.New(errs.CodeUnauthorized, "unknown studio member: "+username)
-	}
-	tok, err := s.signer.SignSession(auth.SessionClaims{
-		Subject:   u.ID,
-		Username:  u.Username,
-		Role:      u.GlobalRole,
-		ExpiresAt: s.now().Add(7 * 24 * time.Hour).Unix(),
-	})
-	if err != nil {
-		return LoginResult{}, err
-	}
-	return LoginResult{User: u, Token: tok}, nil
-}
-
 // ListUsers returns all studio user profiles.
 func (s *Service) ListUsers(ctx context.Context) ([]protocol.UserRecord, error) {
 	return s.repo.ListUsers(ctx)
 }
 
-// ListProjects returns projects visible to the caller's RBAC role (guests only see assigned projects).
-func (s *Service) ListProjects(ctx context.Context, userID string, role protocol.StudioRole) ([]protocol.ProjectRecord, error) {
-	return s.repo.ListProjectsForUser(ctx, userID, auth.Can(role, auth.ActionViewAllProjects))
+// ListProjectsForCaller returns projects visible to the caller's multi-role permissions.
+func (s *Service) ListProjectsForCaller(ctx context.Context, caller protocol.UserRecord) ([]protocol.ProjectRecord, error) {
+	return s.repo.ListProjectsForUser(ctx, caller.ID, auth.UserCan(caller, auth.ActionViewAllProjects))
 }
 
-// CreateProject creates a new isolated studio production workspace (requires projects:manage).
-func (s *Service) CreateProject(ctx context.Context, callerID string, role protocol.StudioRole, slug, name string) (protocol.ProjectRecord, error) {
-	if !auth.Can(role, auth.ActionManageProjects) {
-		return protocol.ProjectRecord{}, errs.New(errs.CodeForbidden, "insufficient role permission to create project")
+// CreateProjectForCaller creates a new isolated studio production workspace (requires projects:manage).
+func (s *Service) CreateProjectForCaller(ctx context.Context, caller protocol.UserRecord, slug, name string) (protocol.ProjectRecord, error) {
+	if err := requireAction(caller, auth.ActionManageProjects, "创建或管理项目"); err != nil {
+		return protocol.ProjectRecord{}, err
 	}
 	p := protocol.ProjectRecord{
 		ID:        randomHexID("proj", 6),
 		Slug:      firstNonEmpty(strings.TrimSpace(slug), randomHexID("ep", 4)),
 		Name:      firstNonEmpty(strings.TrimSpace(name), "未命名工作室项目"),
-		OwnerID:   callerID,
+		OwnerID:   caller.ID,
 		CreatedAt: s.now(),
 	}
 	if err := s.repo.SaveProject(ctx, p); err != nil {
@@ -130,10 +103,27 @@ func (s *Service) SetAssetFavorite(ctx context.Context, assetID string, fav bool
 	return s.repo.ToggleAssetFavorite(ctx, assetID, fav)
 }
 
-// SubmitShardedBatch expands ${a}..${z} filename templates into parallel child jobs sharded across online GPU nodes.
+// SubmitJobForCaller validates jobs:submit permission on caller before scheduling onto the GPU fleet.
+func (s *Service) SubmitJobForCaller(ctx context.Context, caller protocol.UserRecord, req protocol.JobSubmitRequest) (protocol.JobRecord, error) {
+	if err := requireAction(caller, auth.ActionSubmitJob, "派发单机/多机 AIGC 渲染任务"); err != nil {
+		return protocol.JobRecord{}, err
+	}
+	return s.submitJobWithSubmitter(ctx, caller.ID, req)
+}
+
+// SubmitShardedBatch expands ${a}..${z} filename templates using a single StudioRole (convenience wrapper).
 func (s *Service) SubmitShardedBatch(ctx context.Context, role protocol.StudioRole, req protocol.BatchCreateRequest) (protocol.BatchRunRecord, error) {
-	if !auth.Can(role, auth.ActionSubmitJob) {
-		return protocol.BatchRunRecord{}, errs.New(errs.CodeForbidden, "role is not permitted to submit batch jobs")
+	return s.SubmitShardedBatchForCaller(ctx, protocol.UserRecord{
+		ID:       "usr_" + string(role),
+		Username: string(role),
+		Roles:    []protocol.StudioRole{role},
+	}, req)
+}
+
+// SubmitShardedBatchForCaller expands ${a}..${z} filename templates into parallel child jobs sharded across online GPU nodes.
+func (s *Service) SubmitShardedBatchForCaller(ctx context.Context, caller protocol.UserRecord, req protocol.BatchCreateRequest) (protocol.BatchRunRecord, error) {
+	if err := requireAction(caller, auth.ActionSubmitBatch, "派发多节点分片批处理任务"); err != nil {
+		return protocol.BatchRunRecord{}, err
 	}
 	if len(req.InputFiles) == 0 {
 		return protocol.BatchRunRecord{}, errs.New(errs.CodeInvalidArgument, "at least one input file is required for batch run")
@@ -153,7 +143,7 @@ func (s *Service) SubmitShardedBatch(ctx context.Context, role protocol.StudioRo
 		params["input_file"] = fileRef
 		params["prompt"] = prompt
 
-		j, err := s.SubmitJob(ctx, protocol.JobSubmitRequest{
+		j, err := s.submitJobWithSubmitter(ctx, caller.ID, protocol.JobSubmitRequest{
 			ProjectID:      projID,
 			BatchID:        batchID,
 			Scene:          firstNonEmpty(req.Scene, "video_swap"),
@@ -248,20 +238,37 @@ func (s *Service) GetReviewPipelineItems(ctx context.Context, pipelineID string)
 	return s.repo.ListReviewItems(ctx, pipelineID)
 }
 
-// GradeReviewShot applies an ABCD grade, enforces Director Lock RBAC rules, and checks optimistic version concurrency.
+// GradeReviewShot applies an ABCD grade using a single StudioRole convenience wrapper.
 func (s *Service) GradeReviewShot(ctx context.Context, role protocol.StudioRole, itemID string, req protocol.GradeShotRequest) (protocol.ReviewItemRecord, error) {
-	if !auth.Can(role, auth.ActionGradeReview) {
-		return protocol.ReviewItemRecord{}, errs.New(errs.CodeForbidden, "role cannot grade review shots")
+	return s.GradeReviewShotForCaller(ctx, protocol.UserRecord{
+		ID:       "usr_" + string(role),
+		Username: string(role),
+		Roles:    []protocol.StudioRole{role},
+	}, itemID, req)
+}
+
+// GradeReviewShotForCaller applies an ABCD grade, enforces Director Lock RBAC rules, and checks optimistic concurrency.
+func (s *Service) GradeReviewShotForCaller(ctx context.Context, caller protocol.UserRecord, itemID string, req protocol.GradeShotRequest) (protocol.ReviewItemRecord, error) {
+	if err := requireAction(caller, auth.ActionGradeReview, "ABCD 镜头审片打分"); err != nil {
+		return protocol.ReviewItemRecord{}, err
 	}
 	cur, ok, err := s.repo.GetReviewItem(ctx, itemID)
 	if err != nil || !ok {
 		return protocol.ReviewItemRecord{}, errs.New(errs.CodeNotFound, "review shot not found")
 	}
-	if cur.LockedByDirector && !auth.Can(role, auth.ActionModifyLockedShot) {
-		return protocol.ReviewItemRecord{}, errs.New(errs.CodeForbidden, "shot is A_LOCKED by director and cannot be modified by artist/reviewer")
+	if cur.LockedByDirector && !auth.UserCan(caller, auth.ActionModifyLockedShot) {
+		return protocol.ReviewItemRecord{}, errs.NewWithDetail(
+			errs.CodeForbidden,
+			"该镜头已由导演定稿锁定 [A_LOCKED]，当前身份无权修改已锁定镜头",
+			map[string]any{"required_action": string(auth.ActionModifyLockedShot), "user_roles": caller.EffectiveRoles()},
+		)
 	}
-	if req.LockByDirector != nil && *req.LockByDirector && !auth.Can(role, auth.ActionLockFinalA) {
-		return protocol.ReviewItemRecord{}, errs.New(errs.CodeForbidden, "only director or studio owner can set A_LOCKED")
+	if req.LockByDirector != nil && *req.LockByDirector && !auth.UserCan(caller, auth.ActionLockFinalA) {
+		return protocol.ReviewItemRecord{}, errs.NewWithDetail(
+			errs.CodeForbidden,
+			"仅拥有【导演 (director)】或【管理员 (admin)】身份的账户可执行 [A_LOCKED] 定稿锁定",
+			map[string]any{"required_action": string(auth.ActionLockFinalA), "user_roles": caller.EffectiveRoles()},
+		)
 	}
 
 	next := cur
@@ -316,14 +323,21 @@ func (s *Service) ExportReviewAgentReport(ctx context.Context, pipelineID string
 	return b.String(), nil
 }
 
+// SendChatMessageForCaller checks chat:use permission and appends a node-attributed LLM turn.
+func (s *Service) SendChatMessageForCaller(ctx context.Context, caller protocol.UserRecord, projectID, convID, title, content string) (protocol.ChatConversationRecord, []protocol.ChatMessageRecord, error) {
+	if err := requireAction(caller, auth.ActionUseLLMChat, "调用多节点导演/策划 LLM 对话"); err != nil {
+		return protocol.ChatConversationRecord{}, nil, err
+	}
+	return s.SendChatMessage(ctx, projectID, convID, title, content)
+}
+
 // SendChatMessage appends a user turn and generates a node-attributed director/assistant response.
 func (s *Service) SendChatMessage(ctx context.Context, projectID, convID, title, content string) (protocol.ChatConversationRecord, []protocol.ChatMessageRecord, error) {
 	now := s.now()
 	if convID == "" {
 		convID = randomHexID("chat", 6)
 	}
-	// Route to an online local-llm capable node if present.
-	execNode := "hub-fallback"
+	execNode := "manager-fallback"
 	nodes, _ := s.repo.ListNodes(ctx)
 	for _, n := range nodes {
 		if n.Supports([]string{"lmstudio_llm"}, 0) {

@@ -1,13 +1,13 @@
 /*
-   telax-hub
-   internal/infrastructure/persistence/postgres_repo.go    2026-12-31
+   telax-manager
+   internal/infrastructure/persistence/postgres_repo.go    2027-01-01
     ______     __  __     ______     ______     __     __
    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
     \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
      \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
 
-   @link    : https://github.com/shezw/telax-hub
+   @link    : https://github.com/shezw/telax-manager
    @author  : shezw
    @email   : hello@shezw.com
 */
@@ -18,11 +18,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/shezw/telax-hub/internal/domain/studio"
+	"github.com/shezw/telax-manager/internal/domain/studio"
+	"github.com/shezw/telax-proto/auth"
 	"github.com/shezw/telax-proto/errs"
 	"github.com/shezw/telax-proto/platform"
 	"github.com/shezw/telax-proto/protocol"
@@ -33,7 +35,7 @@ type PostgresRepository struct {
 	pool *pgxpool.Pool
 }
 
-// ConnectPostgres opens a pgxpool connection, applies the embedded schema DDL, and seeds default studio roles.
+// ConnectPostgres opens a pgxpool connection, applies the embedded schema DDL, and seeds default studio accounts.
 func ConnectPostgres(ctx context.Context, dsn string) (*PostgresRepository, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
@@ -60,61 +62,317 @@ func (r *PostgresRepository) Close() {
 }
 
 func (r *PostgresRepository) seedDefaults(ctx context.Context) error {
-	users := []struct{ id, usr, name, role string }{
-		{"usr_owner", "owner", "Studio Owner", "owner"},
-		{"usr_director", "director", "Lead Director", "director"},
-		{"usr_artist", "artist", "VFX / 3D Artist", "artist"},
-		{"usr_reviewer", "reviewer", "QA Reviewer", "reviewer"},
-		{"usr_guest", "guest", "External Vendor", "guest"},
+	defaultHash, _ := auth.HashPassword("telax123")
+	users := []struct {
+		id, usr, name, role string
+		roles               []string
+	}{
+		{"usr_admin", "admin", "Studio 总管理员", "admin", []string{"admin"}},
+		{"usr_director", "director", "执行导演 (兼算力调度)", "director", []string{"director", "node_ops"}},
+		{"usr_artist", "artist", "AIGC 视效制作师", "artist", []string{"artist"}},
+		{"usr_reviewer", "reviewer", "审片质检员", "reviewer", []string{"reviewer"}},
+		{"usr_viewer", "viewer", "外部审阅访客", "viewer", []string{"viewer"}},
 	}
 	for _, u := range users {
 		_, _ = r.pool.Exec(ctx, `
-			INSERT INTO users (id, username, display_name, global_role)
-			VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING`,
-			u.id, u.usr, u.name, u.role,
+			INSERT INTO users (id, username, display_name, passcode_hash, global_role, roles)
+			VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
+			u.id, u.usr, u.name, defaultHash, u.role, u.roles,
 		)
 	}
 	_, _ = r.pool.Exec(ctx, `
 		INSERT INTO projects (id, slug, name, owner_id)
-		VALUES ('proj_default', 'main-episode', '主项目 · 第一季视效成片', 'usr_owner')
+		VALUES ('proj_default', 'main-episode', '主项目 · 第一季视效成片', 'usr_admin')
 		ON CONFLICT (id) DO NOTHING`)
+	polRaw, _ := json.Marshal(DefaultStudioAuthPolicy())
+	_, _ = r.pool.Exec(ctx, `
+		INSERT INTO auth_policies (id, policy_json) VALUES ('default', $1::jsonb)
+		ON CONFLICT (id) DO NOTHING`, string(polRaw))
 	return nil
 }
 
-func (r *PostgresRepository) GetUserByUsername(ctx context.Context, username string) (protocol.UserRecord, bool, error) {
+func scanUserRow(row pgx.Row) (protocol.UserRecord, error) {
 	var u protocol.UserRecord
 	var role string
-	err := r.pool.QueryRow(ctx, `
-		SELECT id, username, display_name, global_role, created_at
-		FROM users WHERE username = $1`, username,
-	).Scan(&u.ID, &u.Username, &u.DisplayName, &role, &u.CreatedAt)
+	var rolesRaw []string
+	err := row.Scan(
+		&u.ID, &u.Username, &u.DisplayName, &u.PasscodeHash, &role,
+		&rolesRaw, &u.CustomActions, &u.DeniedActions, &u.Disabled, &u.LastLoginAt, &u.CreatedAt,
+	)
+	if err != nil {
+		return protocol.UserRecord{}, err
+	}
+	u.GlobalRole = protocol.StudioRole(role)
+	for _, rs := range rolesRaw {
+		u.Roles = append(u.Roles, protocol.StudioRole(rs))
+	}
+	u.Roles = u.EffectiveRoles()
+	u.GlobalRole = u.Roles[0]
+	return u, nil
+}
+
+func (r *PostgresRepository) GetUserByID(ctx context.Context, userID string) (protocol.UserRecord, bool, error) {
+	u, err := scanUserRow(r.pool.QueryRow(ctx, `
+		SELECT id, username, display_name, passcode_hash, global_role, roles, custom_actions, denied_actions, disabled, last_login_at, created_at
+		FROM users WHERE id = $1`, userID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return protocol.UserRecord{}, false, nil
+	}
+	if err != nil {
+		return protocol.UserRecord{}, false, errs.Wrap(errs.CodeInternal, "query user by id", err)
+	}
+	return u, true, nil
+}
+
+func (r *PostgresRepository) GetUserByUsername(ctx context.Context, username string) (protocol.UserRecord, bool, error) {
+	target := strings.ToLower(strings.TrimSpace(username))
+	if target == "owner" {
+		target = "admin"
+	} else if target == "guest" {
+		target = "viewer"
+	}
+	u, err := scanUserRow(r.pool.QueryRow(ctx, `
+		SELECT id, username, display_name, passcode_hash, global_role, roles, custom_actions, denied_actions, disabled, last_login_at, created_at
+		FROM users WHERE LOWER(username) = $1`, target))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return protocol.UserRecord{}, false, nil
 	}
 	if err != nil {
 		return protocol.UserRecord{}, false, errs.Wrap(errs.CodeInternal, "query user", err)
 	}
-	u.GlobalRole = protocol.StudioRole(role)
 	return u, true, nil
 }
 
+func (r *PostgresRepository) SaveUser(ctx context.Context, u protocol.UserRecord) error {
+	u.Roles = u.EffectiveRoles()
+	u.GlobalRole = u.Roles[0]
+	rolesStr := make([]string, len(u.Roles))
+	for i, rl := range u.Roles {
+		rolesStr[i] = string(rl)
+	}
+	if u.CustomActions == nil {
+		u.CustomActions = []string{}
+	}
+	if u.DeniedActions == nil {
+		u.DeniedActions = []string{}
+	}
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO users (id, username, display_name, passcode_hash, global_role, roles, custom_actions, denied_actions, disabled, last_login_at, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		ON CONFLICT (id) DO UPDATE SET
+			username = EXCLUDED.username,
+			display_name = EXCLUDED.display_name,
+			passcode_hash = CASE WHEN EXCLUDED.passcode_hash = '' THEN users.passcode_hash ELSE EXCLUDED.passcode_hash END,
+			global_role = EXCLUDED.global_role,
+			roles = EXCLUDED.roles,
+			custom_actions = EXCLUDED.custom_actions,
+			denied_actions = EXCLUDED.denied_actions,
+			disabled = EXCLUDED.disabled,
+			last_login_at = COALESCE(EXCLUDED.last_login_at, users.last_login_at)`,
+		u.ID, u.Username, u.DisplayName, u.PasscodeHash, string(u.GlobalRole), rolesStr, u.CustomActions, u.DeniedActions, u.Disabled, u.LastLoginAt, u.CreatedAt,
+	)
+	if err != nil {
+		return errs.Wrap(errs.CodeConflict, "save user failed (duplicate username or constraint)", err)
+	}
+	_, _ = r.pool.Exec(ctx, `
+		INSERT INTO project_members (project_id, user_id, role)
+		VALUES ('proj_default', $1, $2) ON CONFLICT DO NOTHING`, u.ID, string(u.GlobalRole))
+	return nil
+}
+
+func (r *PostgresRepository) DeleteUser(ctx context.Context, userID string) error {
+	_, err := r.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	return err
+}
+
 func (r *PostgresRepository) ListUsers(ctx context.Context) ([]protocol.UserRecord, error) {
-	rows, err := r.pool.Query(ctx, `SELECT id, username, display_name, global_role, created_at FROM users ORDER BY username`)
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, username, display_name, passcode_hash, global_role, roles, custom_actions, denied_actions, disabled, last_login_at, created_at
+		FROM users ORDER BY username`)
 	if err != nil {
 		return nil, errs.Wrap(errs.CodeInternal, "list users", err)
 	}
 	defer rows.Close()
 	var out []protocol.UserRecord
 	for rows.Next() {
-		var u protocol.UserRecord
-		var role string
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &role, &u.CreatedAt); err != nil {
+		u, err := scanUserRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		u.GlobalRole = protocol.StudioRole(role)
 		out = append(out, u)
 	}
 	return out, nil
+}
+
+func (r *PostgresRepository) GetAuthPolicy(ctx context.Context) (protocol.AuthPolicy, error) {
+	var raw []byte
+	err := r.pool.QueryRow(ctx, `SELECT policy_json FROM auth_policies WHERE id = 'default'`).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) || len(raw) == 0 {
+		return DefaultStudioAuthPolicy(), nil
+	}
+	if err != nil {
+		return DefaultStudioAuthPolicy(), err
+	}
+	var p protocol.AuthPolicy
+	if json.Unmarshal(raw, &p) != nil || p.SessionTTLDays <= 0 {
+		return DefaultStudioAuthPolicy(), nil
+	}
+	return p, nil
+}
+
+func (r *PostgresRepository) SaveAuthPolicy(ctx context.Context, p protocol.AuthPolicy) error {
+	raw, _ := json.Marshal(p)
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO auth_policies (id, policy_json, updated_at)
+		VALUES ('default', $1::jsonb, NOW())
+		ON CONFLICT (id) DO UPDATE SET policy_json = EXCLUDED.policy_json, updated_at = NOW()`, string(raw))
+	return err
+}
+
+func (r *PostgresRepository) SaveSession(ctx context.Context, s protocol.UserSessionRecord) error {
+	roles := make([]string, len(s.RolesSnapshot))
+	for i, rl := range s.RolesSnapshot {
+		roles[i] = string(rl)
+	}
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO user_sessions (session_id, user_id, username, device_name, roles_snapshot, issued_at, last_renewed_at, expires_at, revoked)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (session_id) DO UPDATE SET
+			roles_snapshot = EXCLUDED.roles_snapshot,
+			last_renewed_at = EXCLUDED.last_renewed_at,
+			expires_at = EXCLUDED.expires_at,
+			revoked = EXCLUDED.revoked`,
+		s.SessionID, s.UserID, s.Username, s.DeviceName, roles, s.IssuedAt, s.LastRenewedAt, s.ExpiresAt, s.Revoked,
+	)
+	return err
+}
+
+func (r *PostgresRepository) GetSession(ctx context.Context, sessionID string) (protocol.UserSessionRecord, bool, error) {
+	var s protocol.UserSessionRecord
+	var roles []string
+	err := r.pool.QueryRow(ctx, `
+		SELECT session_id, user_id, username, device_name, roles_snapshot, issued_at, last_renewed_at, expires_at, revoked
+		FROM user_sessions WHERE session_id = $1`, sessionID,
+	).Scan(&s.SessionID, &s.UserID, &s.Username, &s.DeviceName, &roles, &s.IssuedAt, &s.LastRenewedAt, &s.ExpiresAt, &s.Revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return protocol.UserSessionRecord{}, false, nil
+	}
+	if err != nil {
+		return protocol.UserSessionRecord{}, false, err
+	}
+	for _, rl := range roles {
+		s.RolesSnapshot = append(s.RolesSnapshot, protocol.StudioRole(rl))
+	}
+	return s, true, nil
+}
+
+func (r *PostgresRepository) ListSessions(ctx context.Context) ([]protocol.UserSessionRecord, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT session_id, user_id, username, device_name, roles_snapshot, issued_at, last_renewed_at, expires_at, revoked
+		FROM user_sessions ORDER BY last_renewed_at DESC LIMIT 500`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.UserSessionRecord
+	for rows.Next() {
+		var s protocol.UserSessionRecord
+		var roles []string
+		if err := rows.Scan(&s.SessionID, &s.UserID, &s.Username, &s.DeviceName, &roles, &s.IssuedAt, &s.LastRenewedAt, &s.ExpiresAt, &s.Revoked); err != nil {
+			return nil, err
+		}
+		for _, rl := range roles {
+			s.RolesSnapshot = append(s.RolesSnapshot, protocol.StudioRole(rl))
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func (r *PostgresRepository) UpsertPublicResource(ctx context.Context, res protocol.PublicResourceRecord) error {
+	permsRaw, _ := json.Marshal(res.UserPermissions)
+	filesRaw, _ := json.Marshal(res.Files)
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO public_resources (id, node_id, node_name, node_online, p2p_endpoint, dir_id, name, description, category, node_path, node_max_perm, default_user_perm, user_permissions_json, file_count, total_bytes, files_json, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16::jsonb,$17)
+		ON CONFLICT (id) DO UPDATE SET
+			node_name = EXCLUDED.node_name,
+			node_online = EXCLUDED.node_online,
+			p2p_endpoint = EXCLUDED.p2p_endpoint,
+			name = EXCLUDED.name,
+			description = EXCLUDED.description,
+			category = EXCLUDED.category,
+			node_path = EXCLUDED.node_path,
+			node_max_perm = EXCLUDED.node_max_perm,
+			default_user_perm = EXCLUDED.default_user_perm,
+			user_permissions_json = EXCLUDED.user_permissions_json,
+			file_count = EXCLUDED.file_count,
+			total_bytes = EXCLUDED.total_bytes,
+			files_json = EXCLUDED.files_json,
+			updated_at = EXCLUDED.updated_at`,
+		res.ID, res.NodeID, res.NodeName, res.NodeOnline, res.P2PEndpoint, res.DirID, res.Name, res.Description, res.Category, res.NodePath,
+		string(res.NodeMaxPerm), string(res.DefaultUserPerm), string(permsRaw), res.FileCount, res.TotalBytes, string(filesRaw), res.UpdatedAt,
+	)
+	return err
+}
+
+func scanPublicResource(row pgx.Row) (protocol.PublicResourceRecord, error) {
+	var res protocol.PublicResourceRecord
+	var maxP, defP string
+	var permsRaw, filesRaw []byte
+	err := row.Scan(
+		&res.ID, &res.NodeID, &res.NodeName, &res.NodeOnline, &res.P2PEndpoint, &res.DirID,
+		&res.Name, &res.Description, &res.Category, &res.NodePath, &maxP, &defP,
+		&permsRaw, &res.FileCount, &res.TotalBytes, &filesRaw, &res.UpdatedAt,
+	)
+	if err != nil {
+		return protocol.PublicResourceRecord{}, err
+	}
+	res.NodeMaxPerm = protocol.ResourcePerm(maxP)
+	res.DefaultUserPerm = protocol.ResourcePerm(defP)
+	_ = json.Unmarshal(permsRaw, &res.UserPermissions)
+	if res.UserPermissions == nil {
+		res.UserPermissions = make(map[string]protocol.ResourcePerm)
+	}
+	_ = json.Unmarshal(filesRaw, &res.Files)
+	return res, nil
+}
+
+func (r *PostgresRepository) GetPublicResource(ctx context.Context, resourceID string) (protocol.PublicResourceRecord, bool, error) {
+	res, err := scanPublicResource(r.pool.QueryRow(ctx, `
+		SELECT id, node_id, node_name, node_online, p2p_endpoint, dir_id, name, description, category, node_path, node_max_perm, default_user_perm, user_permissions_json, file_count, total_bytes, files_json, updated_at
+		FROM public_resources WHERE id = $1`, resourceID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return protocol.PublicResourceRecord{}, false, nil
+	}
+	if err != nil {
+		return protocol.PublicResourceRecord{}, false, err
+	}
+	return res, true, nil
+}
+
+func (r *PostgresRepository) ListPublicResources(ctx context.Context) ([]protocol.PublicResourceRecord, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, node_id, node_name, node_online, p2p_endpoint, dir_id, name, description, category, node_path, node_max_perm, default_user_perm, user_permissions_json, file_count, total_bytes, files_json, updated_at
+		FROM public_resources ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.PublicResourceRecord
+	for rows.Next() {
+		res, err := scanPublicResource(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+func (r *PostgresRepository) DeletePublicResource(ctx context.Context, resourceID string) error {
+	_, err := r.pool.Exec(ctx, `DELETE FROM public_resources WHERE id = $1`, resourceID)
+	return err
 }
 
 func (r *PostgresRepository) SaveProject(ctx context.Context, p protocol.ProjectRecord) error {
@@ -129,7 +387,7 @@ func (r *PostgresRepository) SaveProject(ctx context.Context, p protocol.Project
 	}
 	_, _ = r.pool.Exec(ctx, `
 		INSERT INTO project_members (project_id, user_id, role)
-		VALUES ($1, $2, 'owner') ON CONFLICT DO NOTHING`, p.ID, p.OwnerID)
+		VALUES ($1, $2, 'admin') ON CONFLICT DO NOTHING`, p.ID, p.OwnerID)
 	return nil
 }
 
@@ -201,28 +459,35 @@ func (r *PostgresRepository) UpdateInvite(ctx context.Context, inv studio.Invite
 
 func (r *PostgresRepository) UpsertNode(ctx context.Context, n studio.ComputeNode) error {
 	gpusRaw, _ := json.Marshal(n.GPUs)
+	metricsRaw, _ := json.Marshal(n.Metrics)
+	dirsRaw, _ := json.Marshal(n.ResourceDirs)
 	_, err := r.pool.Exec(ctx, `
-		INSERT INTO nodes (id, name, os, arch, p2p_endpoint, seeding_enabled, seeding_quota_gb, capabilities, installed_packs, gpus_json, active_jobs, online, last_seen_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13)
+		INSERT INTO nodes (id, name, os, arch, p2p_endpoint, install_dir, download_dir, seeding_enabled, seeding_quota_gb, capabilities, installed_packs, gpus_json, metrics_json, resource_dirs_json, active_jobs, online, last_seen_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,$17)
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name,
 			p2p_endpoint = EXCLUDED.p2p_endpoint,
+			install_dir = EXCLUDED.install_dir,
+			download_dir = EXCLUDED.download_dir,
 			seeding_enabled = EXCLUDED.seeding_enabled,
 			seeding_quota_gb = EXCLUDED.seeding_quota_gb,
 			capabilities = EXCLUDED.capabilities,
 			installed_packs = EXCLUDED.installed_packs,
 			gpus_json = EXCLUDED.gpus_json,
+			metrics_json = EXCLUDED.metrics_json,
+			resource_dirs_json = EXCLUDED.resource_dirs_json,
 			active_jobs = EXCLUDED.active_jobs,
 			online = EXCLUDED.online,
 			last_seen_at = EXCLUDED.last_seen_at`,
-		n.ID, n.Name, n.OS, n.Arch, n.P2PEndpoint, n.SeedingEnabled, n.SeedingQuotaGB, n.Capabilities, n.InstalledPacks, string(gpusRaw), n.ActiveJobs, n.Online, n.LastSeenAt,
+		n.ID, n.Name, n.OS, n.Arch, n.P2PEndpoint, n.InstallDir, n.DownloadDir, n.SeedingEnabled, n.SeedingQuotaGB, n.Capabilities, n.InstalledPacks,
+		string(gpusRaw), string(metricsRaw), string(dirsRaw), n.ActiveJobs, n.Online, n.LastSeenAt,
 	)
 	return err
 }
 
 func (r *PostgresRepository) ListNodes(ctx context.Context) ([]studio.ComputeNode, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, name, os, arch, p2p_endpoint, seeding_enabled, seeding_quota_gb, capabilities, installed_packs, gpus_json, active_jobs, online, last_seen_at
+		SELECT id, name, os, arch, p2p_endpoint, install_dir, download_dir, seeding_enabled, seeding_quota_gb, capabilities, installed_packs, gpus_json, metrics_json, resource_dirs_json, active_jobs, online, last_seen_at
 		FROM nodes ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -231,11 +496,13 @@ func (r *PostgresRepository) ListNodes(ctx context.Context) ([]studio.ComputeNod
 	var out []studio.ComputeNode
 	for rows.Next() {
 		var n studio.ComputeNode
-		var gpusRaw []byte
-		if err := rows.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.P2PEndpoint, &n.SeedingEnabled, &n.SeedingQuotaGB, &n.Capabilities, &n.InstalledPacks, &gpusRaw, &n.ActiveJobs, &n.Online, &n.LastSeenAt); err != nil {
+		var gpusRaw, metricsRaw, dirsRaw []byte
+		if err := rows.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.P2PEndpoint, &n.InstallDir, &n.DownloadDir, &n.SeedingEnabled, &n.SeedingQuotaGB, &n.Capabilities, &n.InstalledPacks, &gpusRaw, &metricsRaw, &dirsRaw, &n.ActiveJobs, &n.Online, &n.LastSeenAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(gpusRaw, &n.GPUs)
+		_ = json.Unmarshal(metricsRaw, &n.Metrics)
+		_ = json.Unmarshal(dirsRaw, &n.ResourceDirs)
 		out = append(out, n)
 	}
 	return out, nil
@@ -243,11 +510,11 @@ func (r *PostgresRepository) ListNodes(ctx context.Context) ([]studio.ComputeNod
 
 func (r *PostgresRepository) GetNode(ctx context.Context, nodeID string) (studio.ComputeNode, bool, error) {
 	var n studio.ComputeNode
-	var gpusRaw []byte
+	var gpusRaw, metricsRaw, dirsRaw []byte
 	err := r.pool.QueryRow(ctx, `
-		SELECT id, name, os, arch, p2p_endpoint, seeding_enabled, seeding_quota_gb, capabilities, installed_packs, gpus_json, active_jobs, online, last_seen_at
+		SELECT id, name, os, arch, p2p_endpoint, install_dir, download_dir, seeding_enabled, seeding_quota_gb, capabilities, installed_packs, gpus_json, metrics_json, resource_dirs_json, active_jobs, online, last_seen_at
 		FROM nodes WHERE id = $1`, nodeID,
-	).Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.P2PEndpoint, &n.SeedingEnabled, &n.SeedingQuotaGB, &n.Capabilities, &n.InstalledPacks, &gpusRaw, &n.ActiveJobs, &n.Online, &n.LastSeenAt)
+	).Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.P2PEndpoint, &n.InstallDir, &n.DownloadDir, &n.SeedingEnabled, &n.SeedingQuotaGB, &n.Capabilities, &n.InstalledPacks, &gpusRaw, &metricsRaw, &dirsRaw, &n.ActiveJobs, &n.Online, &n.LastSeenAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return studio.ComputeNode{}, false, nil
 	}
@@ -255,6 +522,8 @@ func (r *PostgresRepository) GetNode(ctx context.Context, nodeID string) (studio
 		return studio.ComputeNode{}, false, err
 	}
 	_ = json.Unmarshal(gpusRaw, &n.GPUs)
+	_ = json.Unmarshal(metricsRaw, &n.Metrics)
+	_ = json.Unmarshal(dirsRaw, &n.ResourceDirs)
 	return n, true, nil
 }
 

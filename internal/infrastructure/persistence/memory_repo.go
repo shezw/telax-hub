@@ -1,13 +1,13 @@
 /*
-   telax-hub
-   internal/infrastructure/persistence/memory_repo.go    2026-12-31
+   telax-manager
+   internal/infrastructure/persistence/memory_repo.go    2027-01-01
     ______     __  __     ______     ______     __     __
    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
     \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
      \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
 
-   @link    : https://github.com/shezw/telax-hub
+   @link    : https://github.com/shezw/telax-manager
    @author  : shezw
    @email   : hello@shezw.com
 */
@@ -20,28 +20,39 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/shezw/telax-hub/internal/domain/studio"
+	"github.com/shezw/telax-manager/internal/domain/studio"
+	"github.com/shezw/telax-proto/auth"
 	"github.com/shezw/telax-proto/errs"
 	"github.com/shezw/telax-proto/protocol"
 )
 
+// persistedUser preserves PasscodeHash on disk even though protocol.UserRecord omits it on wire JSON.
+type persistedUser struct {
+	protocol.UserRecord
+	PasscodeHash string `json:"passcode_hash,omitempty"`
+}
+
 type snapshotState struct {
-	Users         map[string]protocol.UserRecord          `json:"users"`
-	Projects      map[string]protocol.ProjectRecord       `json:"projects"`
-	Members       []protocol.ProjectMember                `json:"members"`
-	Invites       map[string]studio.InviteSession         `json:"invites"`
-	Nodes         map[string]studio.ComputeNode           `json:"nodes"`
-	Blobs         map[string]studio.TrackedBlob           `json:"blobs"`
-	Assets        []protocol.AssetRecord                  `json:"assets"`
-	Jobs          []protocol.JobRecord                    `json:"jobs"`
-	Batches       []protocol.BatchRunRecord               `json:"batches"`
-	Pipelines     []protocol.ReviewPipelineRecord         `json:"pipelines"`
-	ReviewItems   map[string]protocol.ReviewItemRecord    `json:"review_items"`
-	Conversations []protocol.ChatConversationRecord       `json:"conversations"`
-	Messages      map[string][]protocol.ChatMessageRecord `json:"messages"`
+	Users         map[string]persistedUser                 `json:"users"`
+	Policy        protocol.AuthPolicy                      `json:"policy"`
+	Sessions      map[string]protocol.UserSessionRecord    `json:"sessions"`
+	Projects      map[string]protocol.ProjectRecord        `json:"projects"`
+	Members       []protocol.ProjectMember                 `json:"members"`
+	Invites       map[string]studio.InviteSession          `json:"invites"`
+	Nodes         map[string]studio.ComputeNode            `json:"nodes"`
+	Resources     map[string]protocol.PublicResourceRecord `json:"resources"`
+	Blobs         map[string]studio.TrackedBlob            `json:"blobs"`
+	Assets        []protocol.AssetRecord                   `json:"assets"`
+	Jobs          []protocol.JobRecord                     `json:"jobs"`
+	Batches       []protocol.BatchRunRecord                `json:"batches"`
+	Pipelines     []protocol.ReviewPipelineRecord          `json:"pipelines"`
+	ReviewItems   map[string]protocol.ReviewItemRecord     `json:"review_items"`
+	Conversations []protocol.ChatConversationRecord        `json:"conversations"`
+	Messages      map[string][]protocol.ChatMessageRecord  `json:"messages"`
 }
 
 // MemoryRepository provides a thread-safe repository with optional atomic file snapshot persistence.
@@ -61,10 +72,12 @@ func NewFileRepository(snapshotPath string) *MemoryRepository {
 	r := &MemoryRepository{
 		filePath: snapshotPath,
 		st: snapshotState{
-			Users:       make(map[string]protocol.UserRecord),
+			Users:       make(map[string]persistedUser),
+			Sessions:    make(map[string]protocol.UserSessionRecord),
 			Projects:    make(map[string]protocol.ProjectRecord),
 			Invites:     make(map[string]studio.InviteSession),
 			Nodes:       make(map[string]studio.ComputeNode),
+			Resources:   make(map[string]protocol.PublicResourceRecord),
 			Blobs:       make(map[string]studio.TrackedBlob),
 			ReviewItems: make(map[string]protocol.ReviewItemRecord),
 			Messages:    make(map[string][]protocol.ChatMessageRecord),
@@ -75,33 +88,107 @@ func NewFileRepository(snapshotPath string) *MemoryRepository {
 			_ = json.Unmarshal(raw, &r.st)
 		}
 	}
+	if r.st.Users == nil {
+		r.st.Users = make(map[string]persistedUser)
+	}
+	if r.st.Sessions == nil {
+		r.st.Sessions = make(map[string]protocol.UserSessionRecord)
+	}
+	if r.st.Resources == nil {
+		r.st.Resources = make(map[string]protocol.PublicResourceRecord)
+	}
 	r.seedDefaults()
 	return r
 }
 
+// DefaultStudioAuthPolicy returns the initial registration and 30-day session auto-renewal policy.
+func DefaultStudioAuthPolicy() protocol.AuthPolicy {
+	return protocol.AuthPolicy{
+		AllowSelfRegister:    true,
+		RequireInviteForReg:  false,
+		DefaultRegisterRoles: []protocol.StudioRole{protocol.StudioRoleArtist},
+		DefaultResourcePerm:  protocol.PermReadDownload,
+		SessionTTLDays:       30,
+		AutoRenewEnabled:     true,
+	}
+}
+
 func (r *MemoryRepository) seedDefaults() {
 	now := time.Now().UTC()
+	if r.st.Policy.SessionTTLDays <= 0 {
+		r.st.Policy = DefaultStudioAuthPolicy()
+	}
+	defaultHash, _ := auth.HashPassword("telax123")
+
 	if len(r.st.Users) == 0 {
 		defaults := []protocol.UserRecord{
-			{ID: "usr_owner", Username: "owner", DisplayName: "Studio Owner", GlobalRole: protocol.StudioRoleOwner, CreatedAt: now},
-			{ID: "usr_director", Username: "director", DisplayName: "Lead Director", GlobalRole: protocol.StudioRoleDirector, CreatedAt: now},
-			{ID: "usr_artist", Username: "artist", DisplayName: "VFX / 3D Artist", GlobalRole: protocol.StudioRoleArtist, CreatedAt: now},
-			{ID: "usr_reviewer", Username: "reviewer", DisplayName: "QA Reviewer", GlobalRole: protocol.StudioRoleReviewer, CreatedAt: now},
-			{ID: "usr_guest", Username: "guest", DisplayName: "External Vendor", GlobalRole: protocol.StudioRoleGuest, CreatedAt: now},
+			{
+				ID:          "usr_admin",
+				Username:    "admin",
+				DisplayName: "Studio 总管理员",
+				Roles:       []protocol.StudioRole{protocol.StudioRoleAdmin},
+				GlobalRole:  protocol.StudioRoleAdmin,
+				CreatedAt:   now,
+			},
+			{
+				ID:          "usr_director",
+				Username:    "director",
+				DisplayName: "执行导演 (兼算力调度)",
+				Roles:       []protocol.StudioRole{protocol.StudioRoleDirector, protocol.StudioRoleNodeOps},
+				GlobalRole:  protocol.StudioRoleDirector,
+				CreatedAt:   now,
+			},
+			{
+				ID:          "usr_artist",
+				Username:    "artist",
+				DisplayName: "AIGC 视效制作师",
+				Roles:       []protocol.StudioRole{protocol.StudioRoleArtist},
+				GlobalRole:  protocol.StudioRoleArtist,
+				CreatedAt:   now,
+			},
+			{
+				ID:          "usr_reviewer",
+				Username:    "reviewer",
+				DisplayName: "审片质检员",
+				Roles:       []protocol.StudioRole{protocol.StudioRoleReviewer},
+				GlobalRole:  protocol.StudioRoleReviewer,
+				CreatedAt:   now,
+			},
+			{
+				ID:          "usr_viewer",
+				Username:    "viewer",
+				DisplayName: "外部审阅访客",
+				Roles:       []protocol.StudioRole{protocol.StudioRoleViewer},
+				GlobalRole:  protocol.StudioRoleViewer,
+				CreatedAt:   now,
+			},
 		}
 		for _, u := range defaults {
-			r.st.Users[u.ID] = u
+			u.PasscodeHash = defaultHash
+			r.st.Users[u.ID] = persistedUser{UserRecord: u, PasscodeHash: defaultHash}
+		}
+	} else {
+		for k, pu := range r.st.Users {
+			pu.UserRecord.Roles = pu.UserRecord.EffectiveRoles()
+			pu.UserRecord.GlobalRole = pu.UserRecord.Roles[0]
+			if pu.PasscodeHash == "" {
+				pu.PasscodeHash = defaultHash
+			}
+			pu.UserRecord.PasscodeHash = pu.PasscodeHash
+			r.st.Users[k] = pu
 		}
 	}
+
 	if len(r.st.Projects) == 0 {
 		r.st.Projects["proj_default"] = protocol.ProjectRecord{
-			ID: "proj_default", Slug: "main-episode", Name: "主项目 · 第一季视效成片", OwnerID: "usr_owner", CreatedAt: now,
+			ID: "proj_default", Slug: "main-episode", Name: "主项目 · 第一季视效成片", OwnerID: "usr_admin", CreatedAt: now,
 		}
 		r.st.Members = append(r.st.Members,
-			protocol.ProjectMember{ProjectID: "proj_default", UserID: "usr_owner", Role: protocol.StudioRoleOwner},
+			protocol.ProjectMember{ProjectID: "proj_default", UserID: "usr_admin", Role: protocol.StudioRoleAdmin},
 			protocol.ProjectMember{ProjectID: "proj_default", UserID: "usr_director", Role: protocol.StudioRoleDirector},
 			protocol.ProjectMember{ProjectID: "proj_default", UserID: "usr_artist", Role: protocol.StudioRoleArtist},
 			protocol.ProjectMember{ProjectID: "proj_default", UserID: "usr_reviewer", Role: protocol.StudioRoleReviewer},
+			protocol.ProjectMember{ProjectID: "proj_default", UserID: "usr_viewer", Role: protocol.StudioRoleViewer},
 		)
 	}
 }
@@ -116,38 +203,218 @@ func (r *MemoryRepository) flushLocked() {
 		return
 	}
 	tmp := r.filePath + ".tmp"
-	if os.WriteFile(tmp, raw, 0o644) == nil {
+	if os.WriteFile(tmp, raw, 0o600) == nil {
 		_ = os.Rename(tmp, r.filePath)
 	}
+}
+
+func toDomainUser(pu persistedUser) protocol.UserRecord {
+	u := pu.UserRecord
+	u.Roles = u.EffectiveRoles()
+	u.GlobalRole = u.Roles[0]
+	u.PasscodeHash = pu.PasscodeHash
+	return u
+}
+
+func (r *MemoryRepository) GetUserByID(_ context.Context, userID string) (protocol.UserRecord, bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	pu, ok := r.st.Users[userID]
+	if !ok {
+		return protocol.UserRecord{}, false, nil
+	}
+	return toDomainUser(pu), true, nil
 }
 
 func (r *MemoryRepository) GetUserByUsername(_ context.Context, username string) (protocol.UserRecord, bool, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, u := range r.st.Users {
-		if u.Username == username {
-			return u, true, nil
+	target := strings.ToLower(strings.TrimSpace(username))
+	if target == "owner" {
+		target = "admin"
+	} else if target == "guest" {
+		target = "viewer"
+	}
+	for _, pu := range r.st.Users {
+		if strings.ToLower(pu.Username) == target {
+			return toDomainUser(pu), true, nil
 		}
 	}
 	return protocol.UserRecord{}, false, nil
+}
+
+func (r *MemoryRepository) SaveUser(_ context.Context, u protocol.UserRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u.Roles = u.EffectiveRoles()
+	u.GlobalRole = u.Roles[0]
+	for id, existing := range r.st.Users {
+		if id != u.ID && strings.EqualFold(existing.Username, u.Username) {
+			return errs.New(errs.CodeConflict, "用户名已存在: "+u.Username)
+		}
+	}
+	hash := u.PasscodeHash
+	if hash == "" {
+		if prev, ok := r.st.Users[u.ID]; ok {
+			hash = prev.PasscodeHash
+		}
+	}
+	u.PasscodeHash = hash
+	r.st.Users[u.ID] = persistedUser{UserRecord: u, PasscodeHash: hash}
+
+	// Ensure newly created user is attached to default project so basic project queries work out of the box
+	hasMember := false
+	for _, m := range r.st.Members {
+		if m.ProjectID == "proj_default" && m.UserID == u.ID {
+			hasMember = true
+			break
+		}
+	}
+	if !hasMember {
+		r.st.Members = append(r.st.Members, protocol.ProjectMember{
+			ProjectID: "proj_default",
+			UserID:    u.ID,
+			Role:      u.GlobalRole,
+		})
+	}
+	r.flushLocked()
+	return nil
+}
+
+func (r *MemoryRepository) DeleteUser(_ context.Context, userID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.st.Users, userID)
+	for sid, sess := range r.st.Sessions {
+		if sess.UserID == userID {
+			sess.Revoked = true
+			r.st.Sessions[sid] = sess
+		}
+	}
+	for rid, res := range r.st.Resources {
+		if res.UserPermissions != nil {
+			delete(res.UserPermissions, userID)
+			r.st.Resources[rid] = res
+		}
+	}
+	r.flushLocked()
+	return nil
 }
 
 func (r *MemoryRepository) ListUsers(_ context.Context) ([]protocol.UserRecord, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]protocol.UserRecord, 0, len(r.st.Users))
-	for _, u := range r.st.Users {
-		out = append(out, u)
+	for _, pu := range r.st.Users {
+		out = append(out, toDomainUser(pu))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Username < out[j].Username })
 	return out, nil
+}
+
+func (r *MemoryRepository) GetAuthPolicy(_ context.Context) (protocol.AuthPolicy, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p := r.st.Policy
+	if p.SessionTTLDays <= 0 {
+		p = DefaultStudioAuthPolicy()
+	}
+	return p, nil
+}
+
+func (r *MemoryRepository) SaveAuthPolicy(_ context.Context, p protocol.AuthPolicy) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.st.Policy = p
+	r.flushLocked()
+	return nil
+}
+
+func (r *MemoryRepository) SaveSession(_ context.Context, sess protocol.UserSessionRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.st.Sessions[sess.SessionID] = sess
+	r.flushLocked()
+	return nil
+}
+
+func (r *MemoryRepository) GetSession(_ context.Context, sessionID string) (protocol.UserSessionRecord, bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	s, ok := r.st.Sessions[sessionID]
+	return s, ok, nil
+}
+
+func (r *MemoryRepository) ListSessions(_ context.Context) ([]protocol.UserSessionRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]protocol.UserSessionRecord, 0, len(r.st.Sessions))
+	for _, s := range r.st.Sessions {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LastRenewedAt.After(out[j].LastRenewedAt) })
+	return out, nil
+}
+
+func (r *MemoryRepository) UpsertPublicResource(_ context.Context, res protocol.PublicResourceRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if res.UserPermissions == nil {
+		res.UserPermissions = make(map[string]protocol.ResourcePerm)
+	}
+	r.st.Resources[res.ID] = res
+	r.flushLocked()
+	return nil
+}
+
+func (r *MemoryRepository) GetPublicResource(_ context.Context, resourceID string) (protocol.PublicResourceRecord, bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	res, ok := r.st.Resources[resourceID]
+	if !ok {
+		return protocol.PublicResourceRecord{}, false, nil
+	}
+	return cloneResource(res), true, nil
+}
+
+func (r *MemoryRepository) ListPublicResources(_ context.Context) ([]protocol.PublicResourceRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]protocol.PublicResourceRecord, 0, len(r.st.Resources))
+	for _, res := range r.st.Resources {
+		out = append(out, cloneResource(res))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (r *MemoryRepository) DeletePublicResource(_ context.Context, resourceID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.st.Resources, resourceID)
+	r.flushLocked()
+	return nil
+}
+
+func cloneResource(src protocol.PublicResourceRecord) protocol.PublicResourceRecord {
+	cp := src
+	if src.UserPermissions != nil {
+		cp.UserPermissions = make(map[string]protocol.ResourcePerm, len(src.UserPermissions))
+		for k, v := range src.UserPermissions {
+			cp.UserPermissions[k] = v
+		}
+	}
+	if src.Files != nil {
+		cp.Files = append([]protocol.ResourceFileEntry(nil), src.Files...)
+	}
+	return cp
 }
 
 func (r *MemoryRepository) SaveProject(_ context.Context, p protocol.ProjectRecord) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.st.Projects[p.ID] = p
-	r.st.Members = append(r.st.Members, protocol.ProjectMember{ProjectID: p.ID, UserID: p.OwnerID, Role: protocol.StudioRoleOwner})
+	r.st.Members = append(r.st.Members, protocol.ProjectMember{ProjectID: p.ID, UserID: p.OwnerID, Role: protocol.StudioRoleAdmin})
 	r.flushLocked()
 	return nil
 }

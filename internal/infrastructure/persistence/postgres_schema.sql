@@ -1,7 +1,7 @@
--- telax-hub
--- internal/infrastructure/persistence/postgres_schema.sql    2026-12-31
+-- telax-manager
+-- internal/infrastructure/persistence/postgres_schema.sql    2027-01-01
 --
--- @link    : https://github.com/shezw/telax-hub
+-- @link    : https://github.com/shezw/telax-manager
 -- @author  : shezw
 -- @email   : hello@shezw.com
 
@@ -11,7 +11,36 @@ CREATE TABLE IF NOT EXISTS users (
     display_name TEXT NOT NULL,
     passcode_hash TEXT NOT NULL DEFAULT '',
     global_role TEXT NOT NULL DEFAULT 'artist',
+    roles TEXT[] NOT NULL DEFAULT '{artist}',
+    custom_actions TEXT[] NOT NULL DEFAULT '{}',
+    denied_actions TEXT[] NOT NULL DEFAULT '{}',
+    disabled BOOLEAN NOT NULL DEFAULT FALSE,
+    last_login_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS roles TEXT[] NOT NULL DEFAULT '{artist}';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_actions TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS denied_actions TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS auth_policies (
+    id TEXT PRIMARY KEY,
+    policy_json JSONB NOT NULL DEFAULT '{}'::JSONB,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    session_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    username TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    roles_snapshot TEXT[] NOT NULL DEFAULT '{}',
+    issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_renewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -48,14 +77,43 @@ CREATE TABLE IF NOT EXISTS nodes (
     os TEXT NOT NULL,
     arch TEXT NOT NULL,
     p2p_endpoint TEXT NOT NULL DEFAULT '',
+    install_dir TEXT NOT NULL DEFAULT '',
+    download_dir TEXT NOT NULL DEFAULT '',
     seeding_enabled BOOLEAN NOT NULL DEFAULT FALSE,
     seeding_quota_gb BIGINT NOT NULL DEFAULT 0,
     capabilities TEXT[] NOT NULL DEFAULT '{}',
     installed_packs TEXT[] NOT NULL DEFAULT '{}',
     gpus_json JSONB NOT NULL DEFAULT '[]'::JSONB,
+    metrics_json JSONB NOT NULL DEFAULT '{}'::JSONB,
+    resource_dirs_json JSONB NOT NULL DEFAULT '[]'::JSONB,
     active_jobs INT NOT NULL DEFAULT 0,
     online BOOLEAN NOT NULL DEFAULT TRUE,
     last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS install_dir TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS download_dir TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS metrics_json JSONB NOT NULL DEFAULT '{}'::JSONB;
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS resource_dirs_json JSONB NOT NULL DEFAULT '[]'::JSONB;
+
+CREATE TABLE IF NOT EXISTS public_resources (
+    id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    node_name TEXT NOT NULL DEFAULT '',
+    node_online BOOLEAN NOT NULL DEFAULT TRUE,
+    p2p_endpoint TEXT NOT NULL DEFAULT '',
+    dir_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'models',
+    node_path TEXT NOT NULL DEFAULT '',
+    node_max_perm TEXT NOT NULL DEFAULT 'read_download',
+    default_user_perm TEXT NOT NULL DEFAULT 'read_download',
+    user_permissions_json JSONB NOT NULL DEFAULT '{}'::JSONB,
+    file_count INT NOT NULL DEFAULT 0,
+    total_bytes BIGINT NOT NULL DEFAULT 0,
+    files_json JSONB NOT NULL DEFAULT '[]'::JSONB,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS blobs (

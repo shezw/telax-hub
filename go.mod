@@ -1,4 +1,4 @@
-module github.com/shezw/telax-hub
+module github.com/shezw/telax-manager
 
 go 1.24
 

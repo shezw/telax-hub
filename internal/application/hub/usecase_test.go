@@ -7,7 +7,7 @@
     \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
      \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
 
-   @link    : https://github.com/shezw/telax-hub
+   @link    : https://github.com/shezw/telax-manager
    @author  : shezw
    @email   : hello@shezw.com
 */
@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/shezw/telax-hub/internal/application/hub"
-	"github.com/shezw/telax-hub/internal/infrastructure/persistence"
+	"github.com/shezw/telax-manager/internal/application/hub"
+	"github.com/shezw/telax-manager/internal/infrastructure/persistence"
 	"github.com/shezw/telax-proto/cas"
 	"github.com/shezw/telax-proto/errs"
 	"github.com/shezw/telax-proto/platform"

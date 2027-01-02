@@ -1,0 +1,1626 @@
+<!doctype html>
+<!--
+    telax-manager
+    internal/interfaces/http/manager_ui.html    2027-01-01
+     ______     __  __     ______     ______     __     __
+    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+     \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+      \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+
+    @link    : https://github.com/shezw/telax-manager
+    @author  : shezw
+    @email   : hello@shezw.com
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TelaX Manager // 工作室账户·节点·公共资源治理中枢</title>
+<style>
+  :root {
+    --bg: #070a10;
+    --sidebar: #0c111b;
+    --panel: #111827;
+    --panel-2: #0d1320;
+    --line: #1f2a3d;
+    --line-hi: #2d3c56;
+    --txt: #e5edf8;
+    --muted: #8a9bb5;
+    --blue: #38bdf8;
+    --lime: #a3e635;
+    --amber: #f59e0b;
+    --red: #f87171;
+    --purple: #c084fc;
+    --mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--txt);
+    font-family: var(--sans);
+    font-size: 13px;
+    overflow: hidden;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 248px 1fr;
+    grid-template-rows: 58px 1fr;
+    height: 100vh;
+  }
+  .topbar {
+    grid-column: 1 / -1;
+    background: #0a0f18;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 20px;
+    gap: 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #0ea5e9, #2563eb);
+    display: grid;
+    place-items: center;
+    font-family: var(--mono);
+    font-weight: 900;
+    color: #fff;
+    font-size: 13px;
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.28);
+  }
+  .brand-title {
+    font-family: var(--mono);
+    font-weight: 800;
+    font-size: 14px;
+    letter-spacing: 0.4px;
+  }
+  .brand-sub {
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .top-stats {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--txt);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--lime); }
+  .dot.warn { background: var(--amber); }
+  .dot.err { background: var(--red); }
+
+  .sidebar {
+    background: var(--sidebar);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 16px 12px;
+  }
+  .nav-group-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 1px;
+    padding: 4px 10px 8px;
+    text-transform: uppercase;
+  }
+  .nav-btn {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    padding: 11px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 600;
+    margin-bottom: 5px;
+    transition: all 0.14s ease;
+  }
+  .nav-btn:hover {
+    background: rgba(56, 189, 248, 0.06);
+    color: var(--txt);
+  }
+  .nav-btn.active {
+    background: rgba(56, 189, 248, 0.13);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: #fff;
+  }
+  .nav-count {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: rgba(255,255,255,0.06);
+    color: var(--blue);
+  }
+  .sidebar-footer {
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+
+  .main {
+    overflow-y: auto;
+    padding: 20px 24px 36px;
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  .section-hdr {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    margin-bottom: 16px;
+    gap: 12px;
+  }
+  .section-hdr h1 {
+    margin: 0 0 4px;
+    font-size: 18px;
+    font-weight: 700;
+  }
+  .section-hdr p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .kpi-card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .kpi-val { font-size: 22px; font-weight: 800; font-family: var(--mono); margin: 6px 0 3px; color: #fff; }
+  .kpi-sub { font-size: 11px; color: var(--muted); }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    margin: 0 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .grid-acl { display: grid; grid-template-columns: 330px 1fr; gap: 16px; align-items: start; }
+
+  .btn {
+    background: #1b2538;
+    color: var(--txt);
+    border: 1px solid var(--line-hi);
+    border-radius: 6px;
+    padding: 7px 13px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn:hover { border-color: var(--blue); color: #fff; }
+  .btn-primary {
+    background: #0284c7;
+    border-color: #38bdf8;
+    color: #fff;
+  }
+  .btn-primary:hover { background: #0369a1; }
+  .btn-lime {
+    background: var(--lime);
+    border-color: var(--lime);
+    color: #081004;
+    font-weight: 800;
+  }
+  .btn-danger {
+    background: rgba(248, 113, 113, 0.14);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fca5a5;
+  }
+  .btn-danger:hover { background: rgba(248, 113, 113, 0.25); }
+  .btn-sm { padding: 4px 9px; font-size: 11px; }
+
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    width: 100%;
+    background: #080d16;
+    border: 1px solid var(--line-hi);
+    color: var(--txt);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--blue);
+  }
+  label.fld { display: block; font-size: 11px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+
+  /* QR Pairing Layout — explicit 100% SVG containment so QR never overflows */
+  .pair-box {
+    display: grid;
+    grid-template-columns: 184px 1fr;
+    gap: 18px;
+    align-items: center;
+  }
+  .qr-box {
+    width: 184px;
+    height: 184px;
+    background: #fff;
+    padding: 10px;
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .qr-box svg {
+    width: 100% !important;
+    height: 100% !important;
+    max-width: 100%;
+    max-height: 100%;
+    display: block;
+  }
+  .pin-big {
+    font-family: var(--mono);
+    font-size: 36px;
+    font-weight: 900;
+    letter-spacing: 3px;
+    color: var(--lime);
+    margin: 4px 0 8px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  th {
+    text-align: left;
+    padding: 9px 10px;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    border-bottom: 1px solid var(--line);
+    font-weight: 600;
+  }
+  td {
+    padding: 10px;
+    border-bottom: 1px solid rgba(31, 42, 61, 0.65);
+    vertical-align: middle;
+  }
+  tr:hover td { background: rgba(255, 255, 255, 0.018); }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-family: var(--mono);
+    font-weight: 600;
+    margin: 1px 3px 1px 0;
+    border: 1px solid transparent;
+  }
+  .b-admin { background: rgba(248, 113, 113, 0.15); color: #fca5a5; border-color: rgba(248,113,113,0.35); }
+  .b-director { background: rgba(192, 132, 252, 0.15); color: #d8b4fe; border-color: rgba(192,132,252,0.35); }
+  .b-ops { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; border-color: rgba(56,189,248,0.35); }
+  .b-curator { background: rgba(245, 158, 11, 0.15); color: #fcd34d; border-color: rgba(245,158,11,0.35); }
+  .b-artist { background: rgba(163, 230, 53, 0.14); color: #bef264; border-color: rgba(163,230,53,0.35); }
+  .b-reviewer { background: rgba(45, 212, 191, 0.14); color: #5eead4; border-color: rgba(45,212,191,0.35); }
+  .b-viewer { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border-color: rgba(148,163,184,0.3); }
+
+  .perm-ro { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(245,158,11,0.45); }
+  .perm-rw { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; border-color: rgba(56,189,248,0.4); }
+  .perm-full { background: rgba(163, 230, 53, 0.15); color: #bef264; border-color: rgba(163,230,53,0.4); }
+  .perm-none { background: rgba(248, 113, 113, 0.15); color: #fca5a5; border-color: rgba(248,113,113,0.35); }
+
+  .role-check-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+  .role-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    cursor: pointer;
+  }
+  .role-check input { margin-top: 2px; }
+  .action-override-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+  }
+  .action-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 9px;
+    border-radius: 6px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    font-size: 11px;
+  }
+  .action-row select { width: 116px; padding: 3px 6px; font-size: 11px; }
+
+  .res-item {
+    padding: 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    margin-bottom: 8px;
+    cursor: pointer;
+  }
+  .res-item:hover { border-color: var(--line-hi); }
+  .res-item.active {
+    border-color: var(--blue);
+    background: rgba(56, 189, 248, 0.09);
+  }
+
+  .alert-banner {
+    display: none;
+    padding: 12px 15px;
+    border-radius: 8px;
+    margin-bottom: 14px;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .alert-banner.show { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .alert-banner.err {
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(248, 113, 113, 0.55);
+    color: #fecaca;
+  }
+  .alert-banner.ok {
+    background: rgba(163, 230, 53, 0.13);
+    border: 1px solid rgba(163, 230, 53, 0.45);
+    color: #d9f99d;
+  }
+
+  .node-card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+  .metric-strip {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 8px;
+    margin: 12px 0;
+  }
+  .metric-box {
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+  .metric-box .k { font-size: 10px; color: var(--muted); font-family: var(--mono); }
+  .metric-box .v { font-size: 14px; font-weight: 800; font-family: var(--mono); margin-top: 3px; color: var(--blue); }
+
+  .modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 6, 12, 0.78);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+  }
+  .modal-mask.show { display: flex; }
+  .modal-card {
+    width: 680px;
+    max-width: 94vw;
+    max-height: 90vh;
+    overflow-y: auto;
+    background: var(--panel);
+    border: 1px solid var(--line-hi);
+    border-radius: 12px;
+    padding: 20px 22px;
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">TM</div>
+      <div>
+        <div class="brand-title" id="hdrManagerName">TELAX.MANAGER // 控制与权限治理中枢</div>
+        <div class="brand-sub">独立管理端 · 多身份账户权限 (IAM) · 算力节点与物理目录上限 · 公共资源逐用户 ACL</div>
+      </div>
+    </div>
+    <div class="top-stats">
+      <span class="pill"><span class="dot" id="hdrAliveDot"></span><span id="hdrEndpoint">127.0.0.1:8798</span></span>
+      <span class="pill">在线节点: <strong id="hdrNodesCount">0</strong></span>
+      <span class="pill">账户总数: <strong id="hdrUsersCount">0</strong></span>
+      <span class="pill">公共资源: <strong id="hdrResCount">0</strong></span>
+      <span class="pill" id="hdrAdminBadge">管理员: 本机控制台 (admin)</span>
+      <button class="btn btn-sm" onclick="openAdminLoginModal()">切换管理员登录</button>
+    </div>
+  </header>
+
+  <aside class="sidebar">
+    <div>
+      <div class="nav-group-label">Manager Governance</div>
+      <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview')">
+        <span>01 集群总览与设备配对</span>
+        <span class="nav-count" id="navPinTag">PIN</span>
+      </button>
+      <button class="nav-btn" data-tab="users" onclick="switchTab('users')">
+        <span>02 账户与多身份权限</span>
+        <span class="nav-count" id="navUsersCount">0</span>
+      </button>
+      <button class="nav-btn" data-tab="nodes" onclick="switchTab('nodes')">
+        <span>03 算力节点与目录监控</span>
+        <span class="nav-count" id="navNodesCount">0</span>
+      </button>
+      <button class="nav-btn" data-tab="resources" onclick="switchTab('resources')">
+        <span>04 公共资源与用户 ACL</span>
+        <span class="nav-count" id="navResCount">0</span>
+      </button>
+      <button class="nav-btn" data-tab="security" onclick="switchTab('security')">
+        <span>05 注册策略与 30天保活</span>
+        <span class="nav-count" id="navSessCount">30D</span>
+      </button>
+    </div>
+    <div class="sidebar-footer">
+      <div><strong>职责隔离说明</strong></div>
+      <div><code>telax-manager</code> 专职账户身份、公共资源 ACL 与节点调度治理；AIGC 创作画布由独立的 <code>telax-client</code> 承载。</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div id="globalAlert" class="alert-banner">
+      <div id="globalAlertText"></div>
+      <button class="btn btn-sm" onclick="hideAlert()">关闭</button>
+    </div>
+
+    <!-- TAB 01: OVERVIEW & PAIRING -->
+    <section class="tab-pane active" id="tab-overview">
+      <div class="section-hdr">
+        <div>
+          <h1>集群运行总览与设备接入配对</h1>
+          <p>管理开机自启守护进程，签发算力节点 (telax-node) 与客户端注册邀请 6 位口令及二维码。</p>
+        </div>
+        <button class="btn" onclick="refreshAll()">↻ 刷新全局状态</button>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">ONLINE COMPUTE NODES</div>
+          <div class="kpi-val" id="kpiNodes">0 / 0</div>
+          <div class="kpi-sub" id="kpiTflops">累计算力 0.0 FP16 TFLOPS</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">STUDIO ACCOUNTS</div>
+          <div class="kpi-val" id="kpiUsers">0</div>
+          <div class="kpi-sub">支持单账户绑定多重身份</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">PUBLIC SHARED RESOURCES</div>
+          <div class="kpi-val" id="kpiResources">0</div>
+          <div class="kpi-sub" id="kpiRoResources">含 0 个节点物理只读保护库</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">CLIENT SESSION KEEP-ALIVE</div>
+          <div class="kpi-val" id="kpiKeepAlive">30 天</div>
+          <div class="kpi-sub" id="kpiActiveSessions">活跃保活会话 0 个 · 自动续期开启</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>设备配对口令与二维码签发 (6-Digit PIN & QR)</span>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-sm btn-primary" id="btnPairRoleNode" onclick="setInviteRole('node')">接入算力节点 (NODE)</button>
+              <button class="btn btn-sm" id="btnPairRoleClient" onclick="setInviteRole('client')">客户端邀请 (CLIENT)</button>
+            </div>
+          </div>
+          <div class="pair-box">
+            <div class="qr-box" id="mgrQrBox"></div>
+            <div>
+              <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
+                <select id="mgrPinTTL" style="width:155px;" onchange="mintInvite()">
+                  <option value="3600">有效期: 1 小时</option>
+                  <option value="86400" selected>有效期: 24 小时</option>
+                  <option value="604800">有效期: 7 天</option>
+                  <option value="2592000">有效期: 30 天</option>
+                </select>
+                <button class="btn btn-lime btn-sm" onclick="mintInvite()">↻ 刷新口令</button>
+              </div>
+              <div style="font-size:11px; color:var(--muted); font-family:var(--mono);" id="mgrPinExpire">正在签发口令...</div>
+              <div class="pin-big" id="mgrPinCode">------</div>
+              <div style="display:flex; gap:6px; margin-bottom:8px;">
+                <input type="text" id="mgrInviteURL" readonly />
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button class="btn btn-sm" onclick="copyText('mgrPinCode')">复制 6 位口令</button>
+                <button class="btn btn-sm btn-primary" onclick="copyInputVal('mgrInviteURL')">复制完整配对链接 (可在 Node 端一键粘贴)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Manager 守护服务与开机自启动</span>
+            <span class="badge b-ops" id="autostartBadge">检测中</span>
+          </div>
+          <p style="color:var(--muted); margin:0 0 12px; line-height:1.6;">
+            开启后，系统登录/重启时将自动在后台静默拉起 <code>telax-manager serve --headless</code>（监听 <code>:8798</code> 与局域网发现 <code>UDP :8799</code>），无需手动运行终端命令行。
+          </p>
+          <div style="background:var(--panel-2); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font-family:var(--mono); font-size:11px; margin-bottom:14px;">
+            <div>运行机制: <span id="autoMechanism" style="color:var(--blue);">-</span></div>
+            <div style="margin-top:4px; word-break:break-all;">服务配置: <span id="autoConfigPath" style="color:var(--muted);">-</span></div>
+            <div style="margin-top:4px; word-break:break-all;">数据目录: <span id="mgrDataDir" style="color:var(--muted);">-</span></div>
+          </div>
+          <div style="display:flex; gap:10px;">
+            <button class="btn btn-primary" id="btnToggleAutostart" onclick="toggleManagerAutostart()">启用开机自启动</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 02: MULTI-ROLE ACCOUNTS & PERMISSIONS -->
+    <section class="tab-pane" id="tab-users">
+      <div class="section-hdr">
+        <div>
+          <h1>工作室账户与多身份权限管理 (Multi-Role IAM)</h1>
+          <p>每个账户可同时匹配一个或多个身份（如同时拥有「导演 + 算力运维」或「制作师 + 审片员」），并可按需增减细粒度能力权限。</p>
+        </div>
+        <button class="btn btn-primary" onclick="openUserModal(null)">+ 新建工作室账户</button>
+      </div>
+
+      <div class="card">
+        <table>
+          <thead>
+            <tr>
+              <th>账户 / 显示名称</th>
+              <th>绑定的多重身份 (Roles)</th>
+              <th>权限微调 (额外授予 / 禁止)</th>
+              <th>生效权限数</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="usersTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 03: COMPUTE NODES & DIRECTORY CEILINGS -->
+    <section class="tab-pane" id="tab-nodes">
+      <div class="section-hdr">
+        <div>
+          <h1>算力节点指标与本地目录监控</h1>
+          <p>查看各台 telax-node 上报的算力类型、FP16/INT8 量化指标、安装目录、下载目录，以及各共享资源目录锁定的物理最高权限上限。</p>
+        </div>
+        <button class="btn" onclick="loadNodes()">↻ 刷新节点列表</button>
+      </div>
+      <div id="nodesContainer"></div>
+    </section>
+
+    <!-- TAB 04: PUBLIC RESOURCES & PER-USER ACL MATRIX -->
+    <section class="tab-pane" id="tab-resources">
+      <div class="section-hdr">
+        <div>
+          <h1>公共资源库与逐用户权限手动配置 (Resource ACL Matrix)</h1>
+          <p>为每位成员手动设定对应公共资源的访问权限（禁止访问 / 仅浏览 / 仅调用 / 只读下载 / 读写上传 / 完全控制）。最终生效权限自动受节点目录物理最高权限上限保护。</p>
+        </div>
+        <button class="btn" onclick="loadResources()">↻ 同步节点资源目录</button>
+      </div>
+
+      <div class="grid-acl">
+        <div class="card">
+          <div class="card-title"><span>已注册公共资源目录</span></div>
+          <div id="resourceListCol"></div>
+        </div>
+
+        <div id="resourceDetailCol">
+          <div class="card" style="color:var(--muted); text-align:center; padding:42px 20px;">
+            请先配对或启动至少一台算力节点 (telax-node)，并在左侧选择要配置权限的公共资源目录。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 05: AUTH POLICY & 30-DAY SESSIONS -->
+    <section class="tab-pane" id="tab-security">
+      <div class="section-hdr">
+        <div>
+          <h1>客户端注册策略与 30 天保活自动续期审计</h1>
+          <p>配置客户端账号自助注册开关、新成员默认身份、一个月（30天）登录保活时长与自动滑动续期策略。</p>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>客户端注册与保活策略配置</span></div>
+          <div style="display:grid; gap:12px;">
+            <label class="role-check">
+              <input type="checkbox" id="polAllowReg" checked />
+              <div>
+                <div style="font-weight:700;">允许客户端自助注册账号 (Allow Self-Registration)</div>
+                <div style="font-size:11px; color:var(--muted);">开启后成员可在 TelaX Client 登录页直接注册新账号；关闭后仅可由管理员在后台创建。</div>
+              </div>
+            </label>
+            <label class="role-check">
+              <input type="checkbox" id="polRequireInvite" />
+              <div>
+                <div style="font-weight:700;">注册时强制校验 6 位客户端邀请口令</div>
+                <div style="font-size:11px; color:var(--muted);">开启后外部设备必须输入总览页生成的 CLIENT 6 位口令才允许创建账号。</div>
+              </div>
+            </label>
+            <label class="role-check">
+              <input type="checkbox" id="polAutoRenew" checked />
+              <div>
+                <div style="font-weight:700;">启用自动滑动续期 (Automatic Sliding Renewal)</div>
+                <div style="font-size:11px; color:var(--muted);">客户端活跃访问或启动时自动将登录凭证顺延完整保活周期，实现无感长效登录。</div>
+              </div>
+            </label>
+            <div class="grid-2">
+              <div>
+                <label class="fld">登录会话保活天数 (默认 30 天 / 一个月)</label>
+                <input type="number" id="polTTLDays" min="1" max="365" value="30" />
+              </div>
+              <div>
+                <label class="fld">新接入公共资源默认成员权限</label>
+                <select id="polDefResPerm">
+                  <option value="none">禁止访问 (需管理员逐人授权)</option>
+                  <option value="browse">仅浏览目录与元数据</option>
+                  <option value="use">仅渲染任务挂载调用</option>
+                  <option value="read_download" selected>只读预览与下载</option>
+                  <option value="read_write">读写与上传新增 (禁删除)</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="fld">新注册客户端账号默认赋予的身份 (可多选)</label>
+              <div class="role-check-grid" id="polDefaultRolesBox"></div>
+            </div>
+            <div>
+              <button class="btn btn-primary" onclick="savePolicy()">保存安全与保活策略</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>活跃 30 天客户端保活会话列表</span>
+            <button class="btn btn-sm" onclick="loadSessions()">↻ 刷新会话</button>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>账户 / 设备</th>
+                <th>最近自动续期</th>
+                <th>到期时间</th>
+                <th>状态 / 操作</th>
+              </tr>
+            </thead>
+            <tbody id="sessionsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- MODAL: CREATE / EDIT MULTI-ROLE USER -->
+<div class="modal-mask" id="userModal">
+  <div class="modal-card">
+    <div class="card-title">
+      <span id="userModalTitle">新建工作室账户</span>
+      <button class="btn btn-sm" onclick="closeUserModal()">关闭</button>
+    </div>
+    <input type="hidden" id="editUserId" />
+    <div class="grid-2" style="margin-bottom:12px;">
+      <div>
+        <label class="fld">登录用户名 (2~32位字母/数字/下划线)</label>
+        <input type="text" id="editUsername" placeholder="例如: li_ming" />
+      </div>
+      <div>
+        <label class="fld">成员显示名称</label>
+        <input type="text" id="editDisplayName" placeholder="例如: 李明 · 高级合成师" />
+      </div>
+    </div>
+    <div class="grid-2" style="margin-bottom:12px;">
+      <div>
+        <label class="fld">登录密码 (编辑时留空表示不修改密码)</label>
+        <input type="password" id="editPassword" placeholder="至少 6 位，新建默认 telax123" />
+      </div>
+      <div style="display:flex; align-items:flex-end;">
+        <label class="role-check" style="width:100%;">
+          <input type="checkbox" id="editDisabled" />
+          <div>
+            <div style="font-weight:700; color:var(--red);">停用该账户</div>
+            <div style="font-size:11px; color:var(--muted);">停用后所有已登录 30 天会话立即失效</div>
+          </div>
+        </label>
+      </div>
+    </div>
+
+    <div style="margin-bottom:12px;">
+      <label class="fld">绑定身份 (支持同时勾选一个或多个身份，权限自动取并集)</label>
+      <div class="role-check-grid" id="userRolesCheckboxGrid"></div>
+    </div>
+
+    <div style="margin-bottom:16px;">
+      <label class="fld">细粒度账户能力微调 (可在身份默认权限基础上额外授予或显式禁止)</label>
+      <div class="action-override-grid" id="userActionOverridesGrid"></div>
+    </div>
+
+    <div style="display:flex; justify-content:flex-end; gap:10px;">
+      <button class="btn" onclick="closeUserModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitUserForm()">保存账户与权限配置</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: ADMIN LOGIN -->
+<div class="modal-mask" id="adminLoginModal">
+  <div class="modal-card" style="width:420px;">
+    <div class="card-title">
+      <span>管理员账户登录</span>
+      <button class="btn btn-sm" onclick="closeAdminLoginModal()">关闭</button>
+    </div>
+    <div style="display:grid; gap:12px;">
+      <div>
+        <label class="fld">管理员用户名</label>
+        <input type="text" id="admLoginUser" value="admin" />
+      </div>
+      <div>
+        <label class="fld">密码 (初始默认: telax123)</label>
+        <input type="password" id="admLoginPass" value="telax123" />
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <button class="btn btn-sm" onclick="clearAdminToken()">恢复本机直连凭证</button>
+        <button class="btn btn-primary" onclick="doAdminLogin()">登录管理端</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ROLE_DEFS = [
+  { id: 'admin',    label: '总管理员 (admin)',     cls: 'b-admin',    desc: '账户、节点、公共资源与全局策略完全控制' },
+  { id: 'director', label: '导演 (director)',       cls: 'b-director', desc: '项目管理、任务派发、ABCD 审片与 A_LOCKED 定稿锁定' },
+  { id: 'node_ops', label: '算力运维 (node_ops)',   cls: 'b-ops',      desc: '接入算力节点、释放驻留显存与管理节点能力包' },
+  { id: 'curator',  label: '资产管理 (curator)',    cls: 'b-curator',  desc: '管理公共资源目录及配置成员对应的公共资源权限' },
+  { id: 'artist',   label: '制作师 (artist)',       cls: 'b-artist',   desc: '派发渲染与分片批处理任务、调用 LLM 与参与审片' },
+  { id: 'reviewer', label: '审片员 (reviewer)',     cls: 'b-reviewer', desc: '浏览项目镜头、标注画框与提交 ABCD 审片评级' },
+  { id: 'viewer',   label: '访客 (viewer)',         cls: 'b-viewer',   desc: '仅可浏览授权项目与被显式开放的公共共享资源' }
+];
+
+const ACTION_DEFS = [
+  { id: 'users:manage',         label: '管理账户与身份 (users:manage)' },
+  { id: 'resources:manage',     label: '配置公共资源 ACL (resources:manage)' },
+  { id: 'nodes:manage',         label: '管理算力节点与配对 (nodes:manage)' },
+  { id: 'projects:manage',      label: '创建与管理项目 (projects:manage)' },
+  { id: 'projects:view_all',    label: '浏览全部工作室项目 (projects:view_all)' },
+  { id: 'jobs:submit',          label: '派发 AIGC 渲染任务 (jobs:submit)' },
+  { id: 'batches:submit',       label: '派发多机分片批处理 (batches:submit)' },
+  { id: 'chat:use',             label: '使用导演 LLM 策划 (chat:use)' },
+  { id: 'review:grade',         label: '提交 ABCD 审片打分 (review:grade)' },
+  { id: 'review:lock_final',    label: '导演定稿锁定 A_LOCKED (review:lock_final)' },
+  { id: 'review:modify_locked', label: '修改已定稿锁定镜头 (review:modify_locked)' }
+];
+
+const PERM_OPTIONS = [
+  { value: 'none',          label: '🚫 禁止访问 (客户端不可见)', rank: 0 },
+  { value: 'browse',        label: '👁 仅浏览目录与文件列表',     rank: 1 },
+  { value: 'use',           label: '⚡ 仅渲染任务内部调用',       rank: 2 },
+  { value: 'read_download', label: '📥 只读预览与下载原件',       rank: 3 },
+  { value: 'read_write',    label: '📤 读写与上传新增 (禁止删除)', rank: 4 },
+  { value: 'full',          label: '🛠 完全读写与删除控制',       rank: 5 }
+];
+
+let state = {
+  adminToken: localStorage.getItem('telax_manager_token') || '',
+  inviteRole: 'node',
+  autostartEnabled: false,
+  users: [],
+  nodes: [],
+  resources: [],
+  selectedResId: '',
+  policy: null,
+  sessions: []
+};
+
+function permRank(p) {
+  const f = PERM_OPTIONS.find(o => o.value === p);
+  return f ? f.rank : 0;
+}
+function permLabel(p) {
+  const map = {
+    none: '禁止访问',
+    browse: '仅浏览元数据',
+    use: '仅任务调用',
+    read_download: '只读与下载',
+    read_write: '读写上传(禁删)',
+    full: '完全读写删'
+  };
+  return map[p] || p || '禁止访问';
+}
+function permBadgeClass(p) {
+  if (p === 'full') return 'perm-full';
+  if (p === 'read_write') return 'perm-rw';
+  if (p === 'none') return 'perm-none';
+  return 'perm-ro';
+}
+function roleBadge(r) {
+  const d = ROLE_DEFS.find(x => x.id === r) || { id: r, label: r, cls: 'b-viewer' };
+  return `<span class="badge ${d.cls}">${esc(d.label)}</span>`;
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtBytes(n) {
+  const b = Number(n || 0);
+  if (b < 1024) return b + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
+  return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+
+function showAlert(msg, isErr = false) {
+  const el = document.getElementById('globalAlert');
+  const txt = document.getElementById('globalAlertText');
+  el.className = 'alert-banner show ' + (isErr ? 'err' : 'ok');
+  txt.innerHTML = msg;
+}
+function hideAlert() {
+  document.getElementById('globalAlert').className = 'alert-banner';
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'X-TelaX-Local-Console': '1' }, opts.headers || {});
+  if (!(opts.body instanceof Blob) && typeof opts.body !== 'string' && opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(opts.body);
+  } else if (typeof opts.body === 'string' && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (state.adminToken) {
+    headers['Authorization'] = 'Bearer ' + state.adminToken;
+  }
+  const resp = await fetch(path, Object.assign({}, opts, { headers }));
+  const renewed = resp.headers.get('X-TelaX-Renewed-Token');
+  if (renewed && state.adminToken) {
+    state.adminToken = renewed;
+    localStorage.setItem('telax_manager_token', renewed);
+  }
+  const env = await resp.json().catch(() => ({ code: 'HTTP_' + resp.status, msg: resp.statusText }));
+  if (!resp.ok || env.code !== 'OK') {
+    const err = new Error(env.msg || ('请求失败: ' + env.code));
+    err.code = env.code;
+    err.detail = env.detail;
+    throw err;
+  }
+  return env.data;
+}
+
+function switchTab(tabId) {
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tabId));
+  if (tabId === 'users') loadUsers();
+  if (tabId === 'nodes') loadNodes();
+  if (tabId === 'resources') loadResources();
+  if (tabId === 'security') { loadPolicy(); loadSessions(); }
+}
+
+async function loadHealthAndAutostart() {
+  const h = await api('/api/v1/health');
+  document.getElementById('hdrManagerName').textContent = `${h.manager_name || 'TELAX.MANAGER'} // 权限·节点·公共资源治理中枢`;
+  document.getElementById('hdrEndpoint').textContent = (h.endpoints && h.endpoints[0]) || '127.0.0.1:8798';
+  document.getElementById('mgrDataDir').textContent = h.data_dir || '~/.telax/manager';
+
+  try {
+    const me = await api('/api/v1/auth/me');
+    document.getElementById('hdrAdminBadge').textContent = `当前身份: ${me.user.username} (${(me.user.roles || []).join('+')})`;
+  } catch (_) {}
+
+  try {
+    const auto = await api('/api/v1/system/autostart');
+    state.autostartEnabled = !!auto.enabled;
+    document.getElementById('autoMechanism').textContent = auto.mechanism || '-';
+    document.getElementById('autoConfigPath').textContent = auto.config_path || '-';
+    const badge = document.getElementById('autostartBadge');
+    badge.textContent = auto.enabled ? '已开启开机自启' : '未开启自启';
+    badge.className = 'badge ' + (auto.enabled ? 'b-artist' : 'b-viewer');
+    const btn = document.getElementById('btnToggleAutostart');
+    btn.textContent = auto.enabled ? '关闭开机自启动' : '启用开机自启动';
+    btn.className = 'btn ' + (auto.enabled ? 'btn-danger' : 'btn-primary');
+  } catch (_) {}
+}
+
+async function toggleManagerAutostart() {
+  try {
+    await api('/api/v1/system/autostart', { method: 'POST', body: { enabled: !state.autostartEnabled } });
+    await loadHealthAndAutostart();
+    showAlert(state.autostartEnabled ? '已注册 TelaX Manager 开机静默自启动服务。' : '已移除开机自启动项。');
+  } catch (e) {
+    showAlert(esc(e.message), true);
+  }
+}
+
+function setInviteRole(role) {
+  state.inviteRole = role;
+  document.getElementById('btnPairRoleNode').className = 'btn btn-sm ' + (role === 'node' ? 'btn-primary' : '');
+  document.getElementById('btnPairRoleClient').className = 'btn btn-sm ' + (role === 'client' ? 'btn-primary' : '');
+  mintInvite();
+}
+
+async function mintInvite() {
+  try {
+    const ttl = Number(document.getElementById('mgrPinTTL').value || 86400);
+    const inv = await api('/api/v1/invites', {
+      method: 'POST',
+      body: { role: state.inviteRole, max_uses: 25, ttl_seconds: ttl }
+    });
+    document.getElementById('mgrQrBox').innerHTML = inv.pixel_svg_qr || '';
+    document.getElementById('mgrPinCode').textContent = inv.pin_display || inv.pin;
+    document.getElementById('navPinTag').textContent = inv.pin_display || 'PIN';
+    document.getElementById('mgrInviteURL').value = inv.pages_url || '';
+    const expStr = inv.expires_at ? new Date(inv.expires_at).toLocaleString() : '';
+    document.getElementById('mgrPinExpire').textContent = `${state.inviteRole.toUpperCase()} 配对口令 · 有效至 ${expStr}`;
+  } catch (e) {
+    showAlert('签发配对口令失败: ' + esc(e.message), true);
+  }
+}
+
+async function loadUsers() {
+  const list = await api('/api/v1/admin/users');
+  state.users = list || [];
+  document.getElementById('hdrUsersCount').textContent = state.users.length;
+  document.getElementById('navUsersCount').textContent = state.users.length;
+  document.getElementById('kpiUsers').textContent = state.users.length;
+
+  const tbody = document.getElementById('usersTableBody');
+  tbody.innerHTML = state.users.map(u => {
+    const rolesHtml = (u.roles || [u.global_role]).map(roleBadge).join('');
+    const customHtml = [
+      ...(u.custom_actions || []).map(a => `<span class="badge perm-full">+${esc(a)}</span>`),
+      ...(u.denied_actions || []).map(a => `<span class="badge perm-none">-${esc(a)}</span>`)
+    ].join('') || '<span style="color:var(--muted);">继承身份默认</span>';
+    const statusBadge = u.disabled
+      ? '<span class="badge perm-none">已停用</span>'
+      : '<span class="badge perm-full">正常启用</span>';
+    const delBtn = u.username === 'admin'
+      ? ''
+      : `<button class="btn btn-sm btn-danger" onclick="deleteUser('${esc(u.id)}','${esc(u.username)}')">删除</button>`;
+    return `<tr>
+      <td>
+        <div style="font-weight:700;">${esc(u.display_name)}</div>
+        <div style="font-family:var(--mono); font-size:11px; color:var(--muted);">@${esc(u.username)} · ${esc(u.id)}</div>
+      </td>
+      <td>${rolesHtml}</td>
+      <td>${customHtml}</td>
+      <td style="font-family:var(--mono);">${(u.effective_actions || []).length} / ${ACTION_DEFS.length}</td>
+      <td>${statusBadge}</td>
+      <td style="display:flex; gap:6px;">
+        <button class="btn btn-sm" onclick="openUserModal('${esc(u.id)}')">配置身份与权限</button>
+        ${delBtn}
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function openUserModal(userId) {
+  const u = userId ? state.users.find(x => x.id === userId) : null;
+  document.getElementById('userModalTitle').textContent = u ? `编辑账户身份与权限: @${u.username}` : '新建工作室账户 (支持多身份绑定)';
+  document.getElementById('editUserId').value = u ? u.id : '';
+  document.getElementById('editUsername').value = u ? u.username : '';
+  document.getElementById('editDisplayName').value = u ? u.display_name : '';
+  document.getElementById('editPassword').value = '';
+  document.getElementById('editDisabled').checked = u ? !!u.disabled : false;
+
+  const activeRoles = new Set(u ? (u.roles || [u.global_role]) : ['artist']);
+  document.getElementById('userRolesCheckboxGrid').innerHTML = ROLE_DEFS.map(r => `
+    <label class="role-check">
+      <input type="checkbox" name="uRoleChk" value="${r.id}" ${activeRoles.has(r.id) ? 'checked' : ''} />
+      <div>
+        <div style="font-weight:700;">${esc(r.label)}</div>
+        <div style="font-size:11px; color:var(--muted);">${esc(r.desc)}</div>
+      </div>
+    </label>
+  `).join('');
+
+  const customSet = new Set(u ? (u.custom_actions || []) : []);
+  const deniedSet = new Set(u ? (u.denied_actions || []) : []);
+  document.getElementById('userActionOverridesGrid').innerHTML = ACTION_DEFS.map(a => {
+    const mode = deniedSet.has(a.id) ? 'deny' : (customSet.has(a.id) ? 'grant' : 'inherit');
+    return `<div class="action-row">
+      <span>${esc(a.label)}</span>
+      <select data-act-override="${a.id}">
+        <option value="inherit" ${mode === 'inherit' ? 'selected' : ''}>继承所选身份</option>
+        <option value="grant" ${mode === 'grant' ? 'selected' : ''}>+ 额外授予</option>
+        <option value="deny" ${mode === 'deny' ? 'selected' : ''}>- 显式禁止</option>
+      </select>
+    </div>`;
+  }).join('');
+
+  document.getElementById('userModal').classList.add('show');
+}
+
+function closeUserModal() {
+  document.getElementById('userModal').classList.remove('show');
+}
+
+async function submitUserForm() {
+  const roles = Array.from(document.querySelectorAll('input[name="uRoleChk"]:checked')).map(el => el.value);
+  if (roles.length === 0) {
+    showAlert('请至少为账户勾选一个身份', true);
+    return;
+  }
+  const customActions = [];
+  const deniedActions = [];
+  document.querySelectorAll('select[data-act-override]').forEach(sel => {
+    const act = sel.getAttribute('data-act-override');
+    if (sel.value === 'grant') customActions.push(act);
+    if (sel.value === 'deny') deniedActions.push(act);
+  });
+
+  try {
+    await api('/api/v1/admin/users', {
+      method: 'POST',
+      body: {
+        id: document.getElementById('editUserId').value,
+        username: document.getElementById('editUsername').value.trim(),
+        display_name: document.getElementById('editDisplayName').value.trim(),
+        password: document.getElementById('editPassword').value,
+        roles,
+        custom_actions: customActions,
+        denied_actions: deniedActions,
+        disabled: document.getElementById('editDisabled').checked
+      }
+    });
+    closeUserModal();
+    await loadUsers();
+    if (state.selectedResId) renderResourceDetail();
+    showAlert('账户多身份与权限设置已保存并实时生效。');
+  } catch (e) {
+    showAlert('保存账户失败: ' + esc(e.message), true);
+  }
+}
+
+async function deleteUser(id, username) {
+  if (!confirm(`确定删除账户 @${username} 吗？其关联的 30 天保活会话将被一并吊销。`)) return;
+  try {
+    await api('/api/v1/admin/users?id=' + encodeURIComponent(id), { method: 'DELETE' });
+    await loadUsers();
+    showAlert(`已删除账户 @${esc(username)}。`);
+  } catch (e) {
+    showAlert('删除账户失败: ' + esc(e.message), true);
+  }
+}
+
+async function loadNodes() {
+  const list = await api('/api/v1/nodes');
+  state.nodes = list || [];
+  const onlineCount = state.nodes.filter(n => n.online).length;
+  let totalTflops = 0;
+  state.nodes.forEach(n => { if (n.online && n.metrics) totalTflops += Number(n.metrics.fp16_tflops || 0); });
+
+  document.getElementById('hdrNodesCount').textContent = `${onlineCount}/${state.nodes.length}`;
+  document.getElementById('navNodesCount').textContent = state.nodes.length;
+  document.getElementById('kpiNodes').textContent = `${onlineCount} / ${state.nodes.length}`;
+  document.getElementById('kpiTflops').textContent = `在线累计 ${totalTflops.toFixed(1)} FP16 TFLOPS`;
+
+  const box = document.getElementById('nodesContainer');
+  if (state.nodes.length === 0) {
+    box.innerHTML = `<div class="card" style="color:var(--muted); text-align:center; padding:36px;">
+      暂无已配对算力节点。请启动 <code>telax-node</code>（默认控制台 <code>http://127.0.0.1:8791</code>）并使用总览页的 6 位口令或配对链接一键接入。
+    </div>`;
+    return;
+  }
+
+  box.innerHTML = state.nodes.map(n => {
+    const m = n.metrics || {};
+    const g0 = (n.gpus && n.gpus[0]) || { name: 'Generic Accelerator', backend: 'cpu', vram_free_mb: 0, vram_total_mb: 0 };
+    const types = [...(m.compute_types || []), ...(n.capabilities || [])];
+    const dirs = n.resource_dirs || [];
+    return `<div class="node-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+        <div>
+          <span class="badge ${n.online ? 'perm-full' : 'perm-none'}">${n.online ? '● ONLINE' : '○ OFFLINE'}</span>
+          <strong style="font-size:15px; margin-left:6px;">${esc(n.name)}</strong>
+          <span style="font-family:var(--mono); font-size:11px; color:var(--muted); margin-left:8px;">${esc(n.id)} · ${esc(n.os)}-${esc(n.arch)} · P2P ${esc(n.p2p_endpoint)}</span>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-sm" onclick="controlNode('${esc(n.id)}','free_vram')">释放驻留显存</button>
+        </div>
+      </div>
+
+      <div class="metric-strip">
+        <div class="metric-box"><div class="k">ACCELERATOR</div><div class="v" style="font-size:12px;">${esc(g0.name)}</div></div>
+        <div class="metric-box"><div class="k">VRAM FREE / TOTAL</div><div class="v">${(g0.vram_free_mb/1024).toFixed(1)} / ${(g0.vram_total_mb/1024).toFixed(1)} GB</div></div>
+        <div class="metric-box"><div class="k">FP16 / INT8</div><div class="v">${Number(m.fp16_tflops||0).toFixed(1)} TF / ${Number(m.int8_tops||0).toFixed(0)} TOPS</div></div>
+        <div class="metric-box"><div class="k">CPU / RAM / DISK</div><div class="v">${m.cpu_cores||'-'}C · ${Math.round((m.ram_total_mb||0)/1024)}G · ${m.disk_free_gb||'-'}G</div></div>
+        <div class="metric-box"><div class="k">CONCURRENCY</div><div class="v">${n.active_jobs||0} / ${m.max_concurrent_jobs||2} 并发</div></div>
+        <div class="metric-box"><div class="k">COMPUTE SCORE</div><div class="v">${m.compute_score||'-'}</div></div>
+      </div>
+
+      <div style="margin-bottom:10px;">
+        <span style="font-size:11px; color:var(--muted); margin-right:6px;">注册算力类型:</span>
+        ${types.map(t => `<span class="badge b-ops">${esc(t)}</span>`).join('')}
+      </div>
+
+      <div class="grid-2" style="background:var(--panel-2); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font-family:var(--mono); font-size:11px; margin-bottom:10px;">
+        <div>📦 安装目录 (install_dir): <span style="color:var(--txt);">${esc(n.install_dir || '未上报')}</span></div>
+        <div>📥 下载目录 (download_dir): <span style="color:var(--txt);">${esc(n.download_dir || '未上报')}</span></div>
+      </div>
+
+      <div>
+        <div style="font-size:11px; color:var(--muted); margin-bottom:6px;">节点本地注册的共享资源目录与物理最高权限上限 (${dirs.length} 个):</div>
+        ${dirs.length === 0 ? '<div style="color:var(--muted); font-size:12px;">暂无注册资源目录</div>' : `
+          <table>
+            <thead><tr><th>目录名称 / 分类</th><th>节点本地路径</th><th>文件数 / 容量</th><th>节点锁定的物理最高权限上限</th></tr></thead>
+            <tbody>
+              ${dirs.map(d => `<tr>
+                <td><strong>${esc(d.name)}</strong> <span class="badge b-viewer">${esc(d.category)}</span></td>
+                <td style="font-family:var(--mono); font-size:11px; color:var(--muted);">${esc(d.path)}</td>
+                <td style="font-family:var(--mono);">${d.file_count||0} 个 · ${fmtBytes(d.total_bytes)}</td>
+                <td><span class="badge ${permBadgeClass(d.max_permission)}">🔒 节点上限: ${esc(permLabel(d.max_permission))} (${esc(d.max_permission)})</span></td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        `}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function controlNode(nodeId, action) {
+  try {
+    await api('/api/v1/nodes/control', { method: 'POST', body: { node_id: nodeId, action } });
+    await loadNodes();
+    showAlert(`已向节点 ${esc(nodeId)} 下发 ${esc(action)} 指令。`);
+  } catch (e) {
+    showAlert(esc(e.message), true);
+  }
+}
+
+async function loadResources() {
+  if (state.users.length === 0) {
+    try { await loadUsers(); } catch (_) {}
+  }
+  const list = await api('/api/v1/resources?admin=1');
+  state.resources = list || [];
+  document.getElementById('hdrResCount').textContent = state.resources.length;
+  document.getElementById('navResCount').textContent = state.resources.length;
+  document.getElementById('kpiResources').textContent = state.resources.length;
+  const roCount = state.resources.filter(r => permRank(r.node_max_perm) <= 3).length;
+  document.getElementById('kpiRoResources').textContent = `含 ${roCount} 个节点物理只读保护库`;
+
+  if (state.resources.length > 0 && !state.resources.some(r => r.id === state.selectedResId)) {
+    state.selectedResId = state.resources[0].id;
+  }
+  renderResourceList();
+  renderResourceDetail();
+}
+
+function renderResourceList() {
+  const col = document.getElementById('resourceListCol');
+  if (state.resources.length === 0) {
+    col.innerHTML = `<div style="color:var(--muted); font-size:12px; line-height:1.6;">
+      暂无公共共享资源目录。当算力节点 (telax-node) 配对上线后，其登记的共享资源目录会自动在此汇总。
+    </div>`;
+    return;
+  }
+  col.innerHTML = state.resources.map(r => `
+    <div class="res-item ${r.id === state.selectedResId ? 'active' : ''}" onclick="selectResource('${esc(r.id)}')">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+        <strong>${esc(r.name)}</strong>
+        <span class="badge ${r.node_online ? 'perm-full' : 'perm-none'}">${r.node_online ? '在线' : '离线'}</span>
+      </div>
+      <div style="font-size:11px; color:var(--muted); margin-bottom:6px;">
+        节点: ${esc(r.node_name)} · ${r.file_count||0} 文件 (${fmtBytes(r.total_bytes)})
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:4px;">
+        <span class="badge ${permBadgeClass(r.node_max_perm)}">🔒 节点上限: ${esc(permLabel(r.node_max_perm))}</span>
+        <span class="badge b-viewer">默认: ${esc(permLabel(r.default_user_perm))}</span>
+      </div>
+    </div>
+  `).join('');
+}
+
+function selectResource(id) {
+  state.selectedResId = id;
+  renderResourceList();
+  renderResourceDetail();
+}
+
+function computeEffectiveForUser(res, u) {
+  const userMap = res.user_permissions || {};
+  const hasManage = (u.roles || []).includes('admin') || (u.roles || []).includes('curator') || (u.custom_actions || []).includes('resources:manage');
+  let granted = userMap[u.id];
+  if (!granted) {
+    granted = hasManage ? 'full' : (res.default_user_perm || 'browse');
+  }
+  const effRank = Math.min(permRank(granted), permRank(res.node_max_perm));
+  const effObj = PERM_OPTIONS.find(o => o.rank === effRank) || PERM_OPTIONS[0];
+  return {
+    explicit: userMap[u.id] || 'inherit',
+    granted,
+    effective: effObj.value,
+    capped: permRank(granted) > permRank(res.node_max_perm)
+  };
+}
+
+function renderResourceDetail() {
+  const box = document.getElementById('resourceDetailCol');
+  const res = state.resources.find(r => r.id === state.selectedResId);
+  if (!res) return;
+
+  const isReadOnlyCeiling = permRank(res.node_max_perm) <= 3;
+
+  box.innerHTML = `
+    <div class="card">
+      <div class="card-title">
+        <div>
+          <span>${esc(res.name)}</span>
+          <span class="badge ${permBadgeClass(res.node_max_perm)}" style="margin-left:8px;">
+            🔒 算力节点物理上限: ${esc(permLabel(res.node_max_perm))} (${esc(res.node_max_perm)})
+          </span>
+        </div>
+        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">节点路径: ${esc(res.node_path)}</span>
+      </div>
+
+      ${isReadOnlyCeiling ? `
+        <div style="background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45); color:#fde68a; padding:10px 12px; border-radius:8px; font-size:12px; margin-bottom:14px;">
+          <strong>物理只读保护生效中：</strong> 承载节点 <code>${esc(res.node_name)}</code> 已将此目录最大权限锁定为 <strong>${esc(permLabel(res.node_max_perm))}</strong>。即使在管理端授予「完全控制」或以管理员身份操作，任何上传写入或删除该目录文件的请求都将被节点在磁盘层强制拦截 (<code>NODE_CEILING_BLOCKED</code>)。
+        </div>
+      ` : ''}
+
+      <div class="grid-2" style="margin-bottom:12px;">
+        <div>
+          <label class="fld">公共资源显示名称</label>
+          <input type="text" id="resEditName" value="${esc(res.name)}" />
+        </div>
+        <div>
+          <label class="fld">未单独指定时的默认成员权限 (Default Permission)</label>
+          <select id="resEditDefPerm">
+            ${PERM_OPTIONS.map(o => `<option value="${o.value}" ${res.default_user_perm === o.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <button class="btn btn-primary btn-sm" onclick="saveResourceDefault('${esc(res.id)}')">保存资源名称与默认权限</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>逐用户公共资源权限手动配置矩阵 (Per-User Manual ACL)</span>
+        <span style="font-size:11px; color:var(--muted);">修改下拉框立即保存并同步至对应用户的客户端</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>工作室成员</th>
+            <th>账户身份</th>
+            <th>管理端手动授权级别</th>
+            <th>节点物理上限</th>
+            <th>最终实际生效权限</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${state.users.map(u => {
+            const calc = computeEffectiveForUser(res, u);
+            return `<tr>
+              <td><strong>${esc(u.display_name)}</strong> <span style="color:var(--muted); font-family:var(--mono);">@${esc(u.username)}</span></td>
+              <td>${(u.roles || [u.global_role]).map(roleBadge).join('')}</td>
+              <td>
+                <select onchange="setSingleUserResourcePerm('${esc(res.id)}','${esc(u.id)}', this.value)" style="max-width:230px;">
+                  <option value="inherit" ${calc.explicit === 'inherit' ? 'selected' : ''}>继承默认 (${esc(permLabel(calc.granted))})</option>
+                  ${PERM_OPTIONS.map(o => `<option value="${o.value}" ${calc.explicit === o.value ? 'selected' : ''}>手动指定: ${esc(o.label)}</option>`).join('')}
+                </select>
+              </td>
+              <td><span class="badge ${permBadgeClass(res.node_max_perm)}">${esc(permLabel(res.node_max_perm))}</span></td>
+              <td>
+                <span class="badge ${permBadgeClass(calc.effective)}">${esc(permLabel(calc.effective))}</span>
+                ${calc.capped ? '<span class="badge perm-ro" title="管理端授权高于节点本地目录上限，已被节点上限封顶">受节点上限封顶</span>' : ''}
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>共享目录文件列表与节点物理权限验证 (${(res.files || []).length} 个文件)</span>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <input type="file" id="mgrUploadInput" style="display:none;" onchange="uploadFileToResource('${esc(res.id)}', this)" />
+          <button class="btn btn-sm" onclick="document.getElementById('mgrUploadInput').click()">↑ 上传文件到此目录</button>
+          <button class="btn btn-sm" onclick="createQuickTextInResource('${esc(res.id)}')">+ 写入测试文本文件</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>文件名</th><th>大小</th><th>更新时间</th><th>操作 (受节点物理上限实时校验)</th></tr>
+        </thead>
+        <tbody>
+          ${(res.files || []).length === 0 ? '<tr><td colspan="4" style="color:var(--muted);">目录当前为空</td></tr>' :
+            (res.files || []).map(f => `<tr>
+              <td style="font-family:var(--mono); font-weight:600;">${esc(f.name)}</td>
+              <td style="font-family:var(--mono);">${fmtBytes(f.size_bytes)}</td>
+              <td style="font-family:var(--mono); color:var(--muted);">${f.modified_at ? new Date(f.modified_at).toLocaleString() : '-'}</td>
+              <td style="display:flex; gap:6px;">
+                <button class="btn btn-sm" onclick="downloadResourceFile('${esc(res.id)}','${esc(f.name)}')">下载</button>
+                <button class="btn btn-sm btn-danger" onclick="deleteResourceFile('${esc(res.id)}','${esc(f.name)}')">删除文件</button>
+              </td>
+            </tr>`).join('')
+          }
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function saveResourceDefault(resId) {
+  try {
+    await api('/api/v1/admin/resources/acl', {
+      method: 'POST',
+      body: {
+        resource_id: resId,
+        name: document.getElementById('resEditName').value.trim(),
+        default_user_perm: document.getElementById('resEditDefPerm').value
+      }
+    });
+    await loadResources();
+    showAlert('公共资源默认权限已更新。');
+  } catch (e) {
+    showAlert('更新失败: ' + esc(e.message), true);
+  }
+}
+
+async function setSingleUserResourcePerm(resId, userId, permVal) {
+  try {
+    await api('/api/v1/admin/resources/acl', {
+      method: 'POST',
+      body: { resource_id: resId, user_id: userId, user_perm: permVal }
+    });
+    await loadResources();
+    showAlert('已更新该成员对应的公共资源权限。');
+  } catch (e) {
+    showAlert('配置成员资源权限失败: ' + esc(e.message), true);
+  }
+}
+
+function downloadResourceFile(resId, fileName) {
+  const q = new URLSearchParams({ resource_id: resId, name: fileName });
+  if (state.adminToken) q.set('token', state.adminToken);
+  window.open('/api/v1/resources/download?' + q.toString(), '_blank');
+}
+
+async function uploadFileToResource(resId, inputEl) {
+  const f = inputEl.files && inputEl.files[0];
+  if (!f) return;
+  inputEl.value = '';
+  try {
+    await api(`/api/v1/resources/upload?resource_id=${encodeURIComponent(resId)}&name=${encodeURIComponent(f.name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: f
+    });
+    await loadResources();
+    showAlert(`已上传文件 ${esc(f.name)}。`);
+  } catch (e) {
+    showAlert(`<strong>[${esc(e.code || 'FORBIDDEN')}]</strong> ${esc(e.message)}`, true);
+  }
+}
+
+async function createQuickTextInResource(resId) {
+  const fname = prompt('输入要写入的测试文件名:', 'manager-note-' + Date.now().toString().slice(-4) + '.txt');
+  if (!fname) return;
+  try {
+    await api(`/api/v1/resources/upload?resource_id=${encodeURIComponent(resId)}&name=${encodeURIComponent(fname)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new Blob([`Created from TelaX Manager @ ${new Date().toISOString()}\n`])
+    });
+    await loadResources();
+    showAlert(`已成功写入文件 ${esc(fname)}。`);
+  } catch (e) {
+    showAlert(`<strong>[${esc(e.code || 'NODE_CEILING_BLOCKED')}]</strong> ${esc(e.message)}`, true);
+  }
+}
+
+async function deleteResourceFile(resId, fileName) {
+  try {
+    await api(`/api/v1/resources/files?resource_id=${encodeURIComponent(resId)}&name=${encodeURIComponent(fileName)}`, {
+      method: 'DELETE'
+    });
+    await loadResources();
+    showAlert(`已从共享目录删除文件 ${esc(fileName)}。`);
+  } catch (e) {
+    showAlert(`<strong>[${esc(e.code || 'NODE_CEILING_BLOCKED')}]</strong> ${esc(e.message)}`, true);
+  }
+}
+
+async function loadPolicy() {
+  const pol = await api('/api/v1/admin/policy');
+  state.policy = pol;
+  document.getElementById('polAllowReg').checked = !!pol.allow_self_register;
+  document.getElementById('polRequireInvite').checked = !!pol.require_invite_for_reg;
+  document.getElementById('polAutoRenew').checked = !!pol.auto_renew_enabled;
+  document.getElementById('polTTLDays').value = pol.session_ttl_days || 30;
+  document.getElementById('polDefResPerm').value = pol.default_resource_perm || 'read_download';
+  document.getElementById('kpiKeepAlive').textContent = `${pol.session_ttl_days || 30} 天`;
+
+  const defSet = new Set(pol.default_register_roles || ['artist']);
+  document.getElementById('polDefaultRolesBox').innerHTML = ROLE_DEFS.filter(r => r.id !== 'admin').map(r => `
+    <label class="role-check">
+      <input type="checkbox" name="polDefRole" value="${r.id}" ${defSet.has(r.id) ? 'checked' : ''} />
+      <div><div style="font-weight:700;">${esc(r.label)}</div></div>
+    </label>
+  `).join('');
+}
+
+async function savePolicy() {
+  const roles = Array.from(document.querySelectorAll('input[name="polDefRole"]:checked')).map(x => x.value);
+  try {
+    await api('/api/v1/admin/policy', {
+      method: 'POST',
+      body: {
+        allow_self_register: document.getElementById('polAllowReg').checked,
+        require_invite_for_reg: document.getElementById('polRequireInvite').checked,
+        auto_renew_enabled: document.getElementById('polAutoRenew').checked,
+        session_ttl_days: Number(document.getElementById('polTTLDays').value || 30),
+        default_resource_perm: document.getElementById('polDefResPerm').value,
+        default_register_roles: roles.length ? roles : ['artist']
+      }
+    });
+    await loadPolicy();
+    showAlert('客户端注册与 30 天保活自动续期策略已保存。');
+  } catch (e) {
+    showAlert('保存策略失败: ' + esc(e.message), true);
+  }
+}
+
+async function loadSessions() {
+  const list = await api('/api/v1/admin/sessions');
+  state.sessions = list || [];
+  const active = state.sessions.filter(s => !s.revoked).length;
+  document.getElementById('navSessCount').textContent = `${active}活`;
+  document.getElementById('kpiActiveSessions').textContent = `活跃保活会话 ${active} 个 · 自动滑动续期`;
+
+  const tbody = document.getElementById('sessionsTableBody');
+  if (state.sessions.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="color:var(--muted);">暂无已登录的客户端 30 天会话</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.sessions.map(s => `
+    <tr>
+      <td>
+        <strong>@${esc(s.username)}</strong>
+        <div style="font-size:11px; color:var(--muted); font-family:var(--mono);">${esc(s.device_name || 'Client')}</div>
+      </td>
+      <td style="font-family:var(--mono); font-size:11px;">${new Date(s.last_renewed_at).toLocaleString()}</td>
+      <td style="font-family:var(--mono); font-size:11px;">${new Date(s.expires_at).toLocaleDateString()}</td>
+      <td>
+        ${s.revoked
+          ? '<span class="badge perm-none">已吊销</span>'
+          : `<button class="btn btn-sm btn-danger" onclick="revokeSession('${esc(s.session_id)}')">吊销会话</button>`}
+      </td>
+    </tr>
+  `).join('');
+}
+
+async function revokeSession(sid) {
+  try {
+    await api('/api/v1/admin/sessions?session_id=' + encodeURIComponent(sid), { method: 'DELETE' });
+    await loadSessions();
+    showAlert('已吊销该客户端保活会话。');
+  } catch (e) {
+    showAlert(esc(e.message), true);
+  }
+}
+
+function openAdminLoginModal() { document.getElementById('adminLoginModal').classList.add('show'); }
+function closeAdminLoginModal() { document.getElementById('adminLoginModal').classList.remove('show'); }
+function clearAdminToken() {
+  state.adminToken = '';
+  localStorage.removeItem('telax_manager_token');
+  closeAdminLoginModal();
+  refreshAll();
+}
+async function doAdminLogin() {
+  try {
+    const res = await api('/api/v1/auth/login', {
+      method: 'POST',
+      body: {
+        username: document.getElementById('admLoginUser').value.trim(),
+        password: document.getElementById('admLoginPass').value,
+        device_name: 'TelaX-Manager-WebConsole'
+      }
+    });
+    state.adminToken = res.access_token;
+    localStorage.setItem('telax_manager_token', res.access_token);
+    closeAdminLoginModal();
+    await refreshAll();
+    showAlert(`已作为 @${esc(res.user.username)} 登录管理端 (30 天自动续期已激活)。`);
+  } catch (e) {
+    showAlert('管理员登录失败: ' + esc(e.message), true);
+  }
+}
+
+function copyText(id) {
+  const t = document.getElementById(id).textContent.trim();
+  navigator.clipboard.writeText(t);
+  showAlert('已复制到剪贴板: ' + esc(t));
+}
+function copyInputVal(id) {
+  const t = document.getElementById(id).value.trim();
+  navigator.clipboard.writeText(t);
+  showAlert('已复制配对链接到剪贴板。');
+}
+
+async function refreshAll() {
+  try {
+    await Promise.all([loadHealthAndAutostart(), loadUsers(), loadNodes(), loadResources(), loadPolicy(), loadSessions()]);
+  } catch (e) {
+    showAlert('加载管理端数据提示: ' + esc(e.message), true);
+  }
+}
+
+refreshAll();
+mintInvite();
+setInterval(() => { loadNodes().catch(()=>{}); }, 8000);
+</script>
+</body>
+</html>

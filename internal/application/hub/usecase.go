@@ -1,18 +1,18 @@
 /*
-   telax-hub
-   internal/application/hub/usecase.go    2026-12-31
+   telax-manager
+   internal/application/hub/usecase.go    2027-01-01
     ______     __  __     ______     ______     __     __
    /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
    \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
     \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
      \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
 
-   @link    : https://github.com/shezw/telax-hub
+   @link    : https://github.com/shezw/telax-manager
    @author  : shezw
    @email   : hello@shezw.com
 */
 
-// Package hub orchestrates TelaX Studio pairing, RBAC, WS fleet scheduling, and zero-storage P2P blob tracking.
+// Package hub orchestrates TelaX Manager IAM/ACL, 30-day sessions, pairing, WS fleet scheduling, and P2P blob tracking.
 package hub
 
 import (
@@ -23,7 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/shezw/telax-hub/internal/domain/studio"
+	"github.com/shezw/telax-manager/internal/domain/studio"
 	"github.com/shezw/telax-proto/auth"
 	"github.com/shezw/telax-proto/errs"
 	"github.com/shezw/telax-proto/pairing"
@@ -34,8 +34,24 @@ import (
 
 // Repository defines the full persistence boundary consumed by Service.
 type Repository interface {
+	GetUserByID(ctx context.Context, userID string) (protocol.UserRecord, bool, error)
 	GetUserByUsername(ctx context.Context, username string) (protocol.UserRecord, bool, error)
+	SaveUser(ctx context.Context, u protocol.UserRecord) error
+	DeleteUser(ctx context.Context, userID string) error
 	ListUsers(ctx context.Context) ([]protocol.UserRecord, error)
+
+	GetAuthPolicy(ctx context.Context) (protocol.AuthPolicy, error)
+	SaveAuthPolicy(ctx context.Context, p protocol.AuthPolicy) error
+
+	SaveSession(ctx context.Context, sess protocol.UserSessionRecord) error
+	GetSession(ctx context.Context, sessionID string) (protocol.UserSessionRecord, bool, error)
+	ListSessions(ctx context.Context) ([]protocol.UserSessionRecord, error)
+
+	UpsertPublicResource(ctx context.Context, res protocol.PublicResourceRecord) error
+	GetPublicResource(ctx context.Context, resourceID string) (protocol.PublicResourceRecord, bool, error)
+	ListPublicResources(ctx context.Context) ([]protocol.PublicResourceRecord, error)
+	DeletePublicResource(ctx context.Context, resourceID string) error
+
 	SaveProject(ctx context.Context, p protocol.ProjectRecord) error
 	ListProjectsForUser(ctx context.Context, userID string, viewAll bool) ([]protocol.ProjectRecord, error)
 
@@ -108,7 +124,7 @@ type InviteBundle struct {
 	ExpiresAt  time.Time              `json:"expires_at"`
 }
 
-// Service implements TelaX Hub core use cases with explicit dependency injection.
+// Service implements TelaX Manager core use cases with explicit dependency injection.
 type Service struct {
 	repo       Repository
 	cfg        Config
@@ -118,7 +134,7 @@ type Service struct {
 	dispatcher NodeDispatcher
 }
 
-// NewService constructs a Hub application service.
+// NewService constructs a TelaX Manager application service.
 func NewService(repo Repository, cfg Config) *Service {
 	if cfg.InviteTTL <= 0 {
 		cfg.InviteTTL = 24 * time.Hour
@@ -130,7 +146,7 @@ func NewService(repo Repository, cfg Config) *Service {
 		cfg.MaxFailedAttempts = 5
 	}
 	if cfg.HubName == "" {
-		cfg.HubName = "TelaX-Studio-Hub"
+		cfg.HubName = "TelaX-Manager"
 	}
 	secret := cfg.TokenSecret
 	if len(secret) == 0 {
@@ -144,6 +160,13 @@ func NewService(repo Repository, cfg Config) *Service {
 	}
 }
 
+// SetNowFunc overrides the wall clock for deterministic session TTL and auto-renewal testing.
+func (s *Service) SetNowFunc(fn func() time.Time) {
+	if fn != nil {
+		s.now = fn
+	}
+}
+
 // SetDispatcher attaches a live WebSocket multiplexer for immediate push dispatch and collaboration broadcasts.
 func (s *Service) SetDispatcher(d NodeDispatcher) {
 	s.dispatchMu.Lock()
@@ -151,12 +174,12 @@ func (s *Service) SetDispatcher(d NodeDispatcher) {
 	s.dispatchMu.Unlock()
 }
 
-// Signer exposes the Hub's HMAC token signer for middleware and stream token verification.
+// Signer exposes the Manager's HMAC token signer for middleware and stream token verification.
 func (s *Service) Signer() *auth.Signer {
 	return s.signer
 }
 
-// HubMeta returns the configured Hub display name and advertised LAN endpoints.
+// HubMeta returns the configured Manager display name and advertised LAN endpoints.
 func (s *Service) HubMeta() (string, []string) {
 	return s.cfg.HubName, append([]string(nil), s.cfg.DefaultEndpoints...)
 }
@@ -267,7 +290,7 @@ func (s *Service) ExchangeInvite(ctx context.Context, req protocol.PairExchangeR
 		return protocol.PairExchangeResponse{}, err
 	}
 	if len(sessions) == 0 {
-		return protocol.PairExchangeResponse{}, errs.New(errs.CodePairingExpired, "no active pairing invite session")
+		return protocol.PairExchangeResponse{}, errs.New(errs.CodePairingExpired, "当前没有生效中的配对口令，请在 Manager 端刷新生成")
 	}
 
 	var matched *studio.InviteSession
@@ -290,9 +313,9 @@ func (s *Service) ExchangeInvite(ctx context.Context, req protocol.PairExchangeR
 			}
 		}
 		if locked {
-			return protocol.PairExchangeResponse{}, errs.New(errs.CodePairingLocked, "pairing session locked after maximum failed attempts")
+			return protocol.PairExchangeResponse{}, errs.New(errs.CodePairingLocked, "配对口令错误次数超限，当前口令已锁定")
 		}
-		return protocol.PairExchangeResponse{}, errs.New(errs.CodeUnauthorized, "invalid 6-digit pairing code")
+		return protocol.PairExchangeResponse{}, errs.New(errs.CodeUnauthorized, "6位配对口令不正确")
 	}
 
 	if err := matched.VerifyAndConsume(pin, now); err != nil {
@@ -311,24 +334,30 @@ func (s *Service) ExchangeInvite(ctx context.Context, req protocol.PairExchangeR
 			OS:             req.OS,
 			Arch:           req.Arch,
 			P2PEndpoint:    req.NodeSpec.P2PEndpoint,
+			InstallDir:     req.NodeSpec.InstallDir,
+			DownloadDir:    req.NodeSpec.DownloadDir,
 			SeedingEnabled: req.NodeSpec.SeedingEnabled,
 			SeedingQuotaGB: req.NodeSpec.SeedingQuotaGB,
 			Capabilities:   req.NodeSpec.Capabilities,
 			InstalledPacks: req.NodeSpec.InstalledPacks,
 			GPUs:           req.NodeSpec.GPUs,
+			Metrics:        req.NodeSpec.Metrics,
+			ResourceDirs:   req.NodeSpec.ResourceDirs,
 			Online:         true,
 			LastSeenAt:     now,
 		}
 		if err := s.repo.UpsertNode(ctx, node); err != nil {
 			return protocol.PairExchangeResponse{}, err
 		}
+		s.syncNodePublicResources(ctx, node)
 		s.emit(protocol.WSHubFleetUpdate, node)
 	}
 
 	tok, err := s.signer.SignSession(auth.SessionClaims{
 		Subject:   deviceID,
 		DeviceID:  deviceID,
-		Role:      protocol.StudioRoleArtist,
+		Role:      protocol.StudioRoleNodeOps,
+		Roles:     []protocol.StudioRole{protocol.StudioRoleNodeOps},
 		ExpiresAt: now.Add(365 * 24 * time.Hour).Unix(),
 	})
 	if err != nil {
@@ -338,12 +367,13 @@ func (s *Service) ExchangeInvite(ctx context.Context, req protocol.PairExchangeR
 	return protocol.PairExchangeResponse{
 		DeviceID:    deviceID,
 		HubName:     s.cfg.HubName,
+		ManagerName: s.cfg.HubName,
 		AccessToken: tok,
 		IssuedAt:    now,
 	}, nil
 }
 
-// HeartbeatNode refreshes a worker node's online status, GPU telemetry, and triggers queued job drain.
+// HeartbeatNode refreshes a worker node's online status, compute metrics, resource directory ceilings, and queued job drain.
 func (s *Service) HeartbeatNode(ctx context.Context, reg protocol.NodeRegistration) (studio.ComputeNode, error) {
 	if reg.NodeID == "" {
 		return studio.ComputeNode{}, errs.New(errs.CodeInvalidArgument, "node_id is required")
@@ -356,17 +386,29 @@ func (s *Service) HeartbeatNode(ctx context.Context, reg protocol.NodeRegistrati
 	if exists {
 		activeJobs = existing.ActiveJobs
 	}
+	dirs := reg.ResourceDirs
+	if len(dirs) == 0 && exists {
+		dirs = existing.ResourceDirs
+	}
+	metrics := reg.Metrics
+	if len(metrics.ComputeTypes) == 0 && metrics.FP16TFLOPS <= 0 && exists {
+		metrics = existing.Metrics
+	}
 	node := studio.ComputeNode{
 		ID:             reg.NodeID,
 		Name:           firstNonEmpty(reg.Name, existing.Name, reg.NodeID),
 		OS:             reg.OS,
 		Arch:           reg.Arch,
 		P2PEndpoint:    firstNonEmpty(reg.P2PEndpoint, existing.P2PEndpoint),
+		InstallDir:     firstNonEmpty(reg.InstallDir, existing.InstallDir),
+		DownloadDir:    firstNonEmpty(reg.DownloadDir, existing.DownloadDir),
 		SeedingEnabled: reg.SeedingEnabled,
 		SeedingQuotaGB: reg.SeedingQuotaGB,
 		Capabilities:   reg.Capabilities,
 		InstalledPacks: reg.InstalledPacks,
 		GPUs:           reg.GPUs,
+		Metrics:        metrics,
+		ResourceDirs:   dirs,
 		ActiveJobs:     activeJobs,
 		Online:         true,
 		LastSeenAt:     s.now(),
@@ -374,9 +416,64 @@ func (s *Service) HeartbeatNode(ctx context.Context, reg protocol.NodeRegistrati
 	if err := s.repo.UpsertNode(ctx, node); err != nil {
 		return studio.ComputeNode{}, err
 	}
+	s.syncNodePublicResources(ctx, node)
 	s.emit(protocol.WSHubFleetUpdate, node)
 	s.DrainQueuedJobs(ctx)
 	return node, nil
+}
+
+// syncNodePublicResources synchronizes a node's ResourceDirs into the Manager public resource catalog while preserving manual per-user ACLs.
+func (s *Service) syncNodePublicResources(ctx context.Context, node studio.ComputeNode) {
+	pol, _ := s.repo.GetAuthPolicy(ctx)
+	defPerm := protocol.NormalizeResourcePerm(pol.DefaultResourcePerm, protocol.PermReadDownload)
+	now := s.now()
+
+	activeIDs := make(map[string]bool, len(node.ResourceDirs))
+	for _, d := range node.ResourceDirs {
+		if d.ID == "" || !d.Enabled {
+			continue
+		}
+		resID := "res_" + node.ID + "_" + d.ID
+		activeIDs[resID] = true
+		nodeMax := protocol.NormalizeResourcePerm(d.MaxPermission, protocol.PermReadDownload)
+
+		cur, exists, _ := s.repo.GetPublicResource(ctx, resID)
+		if !exists {
+			cur = protocol.PublicResourceRecord{
+				ID:              resID,
+				NodeID:          node.ID,
+				DirID:           d.ID,
+				Name:            firstNonEmpty(d.Name, d.ID),
+				Category:        firstNonEmpty(d.Category, "models"),
+				DefaultUserPerm: defPerm,
+				UserPermissions: make(map[string]protocol.ResourcePerm),
+			}
+		}
+		cur.NodeName = node.Name
+		cur.NodeOnline = node.Online
+		cur.P2PEndpoint = node.P2PEndpoint
+		if cur.Name == "" {
+			cur.Name = firstNonEmpty(d.Name, d.ID)
+		}
+		if d.Category != "" {
+			cur.Category = d.Category
+		}
+		cur.NodePath = d.Path
+		cur.NodeMaxPerm = nodeMax
+		cur.FileCount = d.FileCount
+		cur.TotalBytes = d.TotalBytes
+		cur.Files = d.Files
+		cur.UpdatedAt = now
+		_ = s.repo.UpsertPublicResource(ctx, cur)
+	}
+
+	// Remove disabled/deleted node dirs from catalog for this node
+	allRes, _ := s.repo.ListPublicResources(ctx)
+	for _, r := range allRes {
+		if r.NodeID == node.ID && !activeIDs[r.ID] {
+			_ = s.repo.DeletePublicResource(ctx, r.ID)
+		}
+	}
 }
 
 // MarkNodeOffline marks a disconnected WebSocket node offline and immediately re-routes any leased jobs.
@@ -388,9 +485,16 @@ func (s *Service) MarkNodeOffline(ctx context.Context, nodeID string) {
 	node.Online = false
 	node.ActiveJobs = 0
 	_ = s.repo.UpsertNode(ctx, node)
+
+	allRes, _ := s.repo.ListPublicResources(ctx)
+	for _, r := range allRes {
+		if r.NodeID == nodeID {
+			r.NodeOnline = false
+			_ = s.repo.UpsertPublicResource(ctx, r)
+		}
+	}
 	s.emit(protocol.WSHubFleetUpdate, node)
 
-	// Immediately fail-over any in-flight jobs leased to this disconnected node.
 	jobs, _ := s.repo.ListJobs(ctx)
 	for _, j := range jobs {
 		if j.AssignedNodeID == nodeID && j.Status == "running" {
@@ -455,7 +559,7 @@ func (s *Service) CheckBlobs(ctx context.Context, digests []string) (protocol.Bl
 	return res, nil
 }
 
-// AnnounceBlob registers a shared model or media asset seeded by a node in Hub's 0-byte P2P tracker.
+// AnnounceBlob registers a shared model or media asset seeded by a node in Manager's 0-byte P2P tracker.
 func (s *Service) AnnounceBlob(ctx context.Context, req protocol.BlobAnnounceRequest) error {
 	if req.NodeID == "" || req.Manifest.BlobSHA256 == "" {
 		return errs.New(errs.CodeInvalidArgument, "node_id and manifest.blob_sha256 are required")
@@ -519,13 +623,18 @@ func (s *Service) LocateBlob(ctx context.Context, sha256Hex string) (protocol.Bl
 	}, nil
 }
 
-// SubmitJob routes a generation task to the best capable GPU node (or queues it if no node is immediately free).
+// SubmitJob routes a generation task to the best capable GPU node.
 func (s *Service) SubmitJob(ctx context.Context, req protocol.JobSubmitRequest) (protocol.JobRecord, error) {
+	return s.submitJobWithSubmitter(ctx, "", req)
+}
+
+func (s *Service) submitJobWithSubmitter(ctx context.Context, submitterID string, req protocol.JobSubmitRequest) (protocol.JobRecord, error) {
 	now := s.now()
 	rec := protocol.JobRecord{
 		JobID:          randomHexID("job", 8),
 		ProjectID:      firstNonEmpty(req.ProjectID, "proj_default"),
 		BatchID:        req.BatchID,
+		SubmitterID:    submitterID,
 		Scene:          firstNonEmpty(req.Scene, "video_swap"),
 		RequiredCaps:   req.RequiredCaps,
 		MinVRAMMB:      req.MinVRAMMB,
@@ -577,11 +686,14 @@ func (s *Service) pickBestNode(ctx context.Context, rec protocol.JobRecord) (stu
 		}
 	}
 	if len(candidates) == 0 {
-		return studio.ComputeNode{}, errs.New(errs.CodeNoCapableNode, "no online GPU node matches required capabilities and VRAM")
+		return studio.ComputeNode{}, errs.New(errs.CodeNoCapableNode, "当前无满足所需算力类型与显存指标的在线节点")
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].ActiveJobs != candidates[j].ActiveJobs {
 			return candidates[i].ActiveJobs < candidates[j].ActiveJobs
+		}
+		if candidates[i].Metrics.ComputeScore != candidates[j].Metrics.ComputeScore {
+			return candidates[i].Metrics.ComputeScore > candidates[j].Metrics.ComputeScore
 		}
 		return candidates[i].MaxFreeVRAMMB() > candidates[j].MaxFreeVRAMMB()
 	})
